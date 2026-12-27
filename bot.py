@@ -1,0 +1,204 @@
+"""WhatsApp PDF-to-Excel bot.
+
+Powered by the official WhatsApp Business Cloud API (free tier).
+What it does:
+  1. Receives a PDF document sent to your WhatsApp number.
+  2. Extracts tables / line items from the PDF.
+  3. Sends back a verified Excel (.xlsx) file.
+
+Setup: copy .env.example to .env, fill the 3 values,
+then follow SETUP_URDU.md (numbered steps, no CLI needed).
+"""
+import os
+import tempfile
+
+import requests
+from dotenv import load_dotenv
+from flask import Flask, jsonify, request
+
+from pdf_to_excel import pdf_to_excel
+
+load_dotenv()
+
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
+VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "fawad123")
+GRAPH = "https://graph.facebook.com/v21.0"
+
+app = Flask(__name__)
+
+
+def _headers(json_only=True):
+    h = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    if json_only:
+        h["Content-Type"] = "application/json"
+    return h
+
+
+def api_url(path=""):
+    return f"{GRAPH}/{PHONE_NUMBER_ID}{path}"
+
+
+def send_text(to, body):
+    requests.post(
+        api_url("/messages"),
+        headers=_headers(),
+        json={
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "text",
+            "text": {"body": body},
+        },
+        timeout=30,
+    )
+
+
+def send_document(to, media_id, filename, caption=""):
+    requests.post(
+        api_url("/messages"),
+        headers=_headers(),
+        json={
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "document",
+            "document": {
+                "id": media_id,
+                "filename": filename,
+                "caption": caption,
+            },
+        },
+        timeout=30,
+    )
+
+
+def download_media(media_id):
+    """Download a WhatsApp media file, return local temp path."""
+    meta = requests.get(
+        f"{GRAPH}/{media_id}", headers=_headers(), timeout=30
+    ).json()
+    file_url = meta["url"]
+    data = requests.get(file_url, headers=_headers(), timeout=120).content
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    tmp.write(data)
+    tmp.close()
+    return tmp.name
+
+
+def upload_media(path):
+    """Upload a file to WhatsApp, return its media id."""
+    with open(path, "rb") as f:
+        resp = requests.post(
+            api_url("/media"),
+            headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+            files={
+                "file": (
+                    os.path.basename(path),
+                    f,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+            data={"messaging_product": "whatsapp"},
+            timeout=120,
+        ).json()
+    return resp["id"]
+
+
+WELCOME = (
+    "Assalam-o-Alaikum! PDF-to-Excel bot hazir hai.\n\n"
+    "Bas apni PDF isi chat me bhej dein — "
+    "mein usay Excel (.xlsx) bana kar wapas bhej dunga.\n\n"
+    "Commands:\n"
+    "• PDF bhejein = Excel hasil karein\n"
+    "• HELP = ye message dobara\n"
+    "• PRICE = rates ki maloomat"
+)
+
+PRICE = (
+    "Rates:\n"
+    "• 1-10 pages: $10\n"
+    "• 11-50 pages: $40\n"
+    "• 50+ pages / bulk: $120\n\n"
+    "Payment ke baad file foran mil jayegi."
+)
+
+
+def handle_text(sender, body):
+    text = (body or "").strip().lower()
+    if text in ("price", "rates", "rate"):
+        send_text(sender, PRICE)
+    else:
+        send_text(sender, WELCOME)
+
+
+def handle_document(sender, doc):
+    filename = doc.get("filename", "file.pdf")
+    if not filename.lower().endswith(".pdf"):
+        send_text(sender, "Sirf PDF file bhejein, mein usi ko Excel me badalta hoon.")
+        return
+    send_text(sender, "PDF mil gayi. Excel ban raha hai, 1 minute...")
+    pdf_path = xlsx_path = None
+    try:
+        pdf_path = download_media(doc["id"])
+        xlsx_path = pdf_path.replace(".pdf", ".xlsx")
+        info = pdf_to_excel(pdf_path, xlsx_path)
+        media_id = upload_media(xlsx_path)
+        caption = (
+            f"Ho gaya! {info['rows']} rows, {info['pages']} pages.\n"
+            f"{info['note']}"
+        )
+        out_name = os.path.splitext(os.path.basename(filename))[0] + ".xlsx"
+        send_document(sender, media_id, out_name, caption)
+    except Exception as exc:  # keep the bot alive, tell the user
+        send_text(
+            sender,
+            "Maazrat, is PDF se data nahi nikal saka. "
+            "Koi aur PDF bhej kar dekhein.",
+        )
+        print("ERROR:", exc)
+    finally:
+        for p in (pdf_path, xlsx_path):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+
+@app.route("/webhook", methods=["GET"])
+def verify():
+    mode = request.args.get("hub.mode")
+    token = request.args.get("hub.verify_token")
+    challenge = request.args.get("hub.challenge")
+    if mode == "subscribe" and token == VERIFY_TOKEN:
+        return challenge, 200
+    return "forbidden", 403
+
+
+@app.route("/webhook", methods=["POST"])
+def incoming():
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        value = data["entry"][0]["changes"][0]["value"]
+        messages = value.get("messages", [])
+        for msg in messages:
+            sender = msg["from"]
+            mtype = msg.get("type")
+            if mtype == "text":
+                handle_text(sender, msg["text"].get("body", ""))
+            elif mtype == "document":
+                handle_document(sender, msg["document"])
+            else:
+                send_text(
+                    sender,
+                    "Me sirf PDF documents process karta hoon. "
+                    "Apni PDF bhej dein ya HELP likhein.",
+                )
+    except Exception as exc:
+        print("WEBHOOK ERROR:", exc)
+    return jsonify({"ok": True})
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return "WhatsApp PDF-to-Excel bot is running."
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
