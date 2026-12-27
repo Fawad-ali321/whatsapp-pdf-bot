@@ -16,7 +16,7 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 
-from pdf_to_excel import pdf_to_excel
+from pdf_to_excel import pdf_to_excel, image_to_excel
 
 load_dotenv()
 
@@ -71,14 +71,14 @@ def send_document(to, media_id, filename, caption=""):
     )
 
 
-def download_media(media_id):
+def download_media(media_id, suffix=".pdf"):
     """Download a WhatsApp media file, return local temp path."""
     meta = requests.get(
         f"{GRAPH}/{media_id}", headers=_headers(), timeout=30
     ).json()
     file_url = meta["url"]
     data = requests.get(file_url, headers=_headers(), timeout=120).content
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     tmp.write(data)
     tmp.close()
     return tmp.name
@@ -105,10 +105,10 @@ def upload_media(path):
 
 WELCOME = (
     "Assalam-o-Alaikum! PDF-to-Excel bot hazir hai.\n\n"
-    "Bas apni PDF isi chat me bhej dein — "
+    "Bas apni PDF ya invoice ki photo isi chat me bhej dein — "
     "mein usay Excel (.xlsx) bana kar wapas bhej dunga.\n\n"
     "Commands:\n"
-    "• PDF bhejein = Excel hasil karein\n"
+    "• PDF ya photo bhejein = Excel hasil karein\n"
     "• HELP = ye message dobara\n"
     "• PRICE = rates ki maloomat"
 )
@@ -161,6 +161,32 @@ def handle_document(sender, doc):
                 os.remove(p)
 
 
+def handle_image(sender, image):
+    send_text(sender, "Photo mil gayi. OCR se parh kar Excel ban raha hai, 1 minute...")
+    img_path = xlsx_path = None
+    try:
+        img_path = download_media(image["id"], suffix=".jpg")
+        xlsx_path = img_path.replace(".jpg", ".xlsx")
+        info = image_to_excel(img_path, xlsx_path)
+        media_id = upload_media(xlsx_path)
+        caption = (
+            f"Ho gaya! {info['rows']} rows.\n"
+            f"{info['note']}"
+        )
+        send_document(sender, media_id, "photo-data.xlsx", caption)
+    except Exception as exc:
+        send_text(
+            sender,
+            "Maazrat, is photo se data nahi parh saka. "
+            "Saaf, seedhi photo bhej kar dekhein.",
+        )
+        print("IMAGE ERROR:", exc)
+    finally:
+        for pth in (img_path, xlsx_path):
+            if pth and os.path.exists(pth):
+                os.remove(pth)
+
+
 @app.route("/webhook", methods=["GET"])
 def verify():
     mode = request.args.get("hub.mode")
@@ -184,11 +210,13 @@ def incoming():
                 handle_text(sender, msg["text"].get("body", ""))
             elif mtype == "document":
                 handle_document(sender, msg["document"])
+            elif mtype == "image":
+                handle_image(sender, msg["image"])
             else:
                 send_text(
                     sender,
-                    "Me sirf PDF documents process karta hoon. "
-                    "Apni PDF bhej dein ya HELP likhein.",
+                    "Me PDF aur invoice ki photo process karta hoon. "
+                    "Apni PDF ya photo bhej dein ya HELP likhein.",
                 )
     except Exception as exc:
         print("WEBHOOK ERROR:", exc)
