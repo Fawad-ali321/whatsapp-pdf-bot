@@ -11,6 +11,7 @@ then follow SETUP_URDU.md (numbered steps, no CLI needed).
 """
 import os
 import tempfile
+import threading
 
 import requests
 from dotenv import load_dotenv
@@ -26,6 +27,8 @@ VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "fawad123")
 GRAPH = "https://graph.facebook.com/v21.0"
 
 app = Flask(__name__)
+_seen_ids = set()
+_seen_lock = threading.Lock()
 
 
 def _headers(json_only=True):
@@ -197,27 +200,40 @@ def verify():
     return "forbidden", 403
 
 
+def _process(msg):
+    sender = msg["from"]
+    mtype = msg.get("type")
+    try:
+        if mtype == "text":
+            handle_text(sender, msg["text"].get("body", ""))
+        elif mtype == "document":
+            handle_document(sender, msg["document"])
+        elif mtype == "image":
+            handle_image(sender, msg["image"])
+        else:
+            send_text(
+                sender,
+                "Me PDF aur invoice ki photo process karta hoon. "
+                "Apni PDF ya photo bhej dein ya HELP likhein.",
+            )
+    except Exception as exc:
+        print("PROCESS ERROR:", exc)
+
+
 @app.route("/webhook", methods=["POST"])
 def incoming():
+    # Reply to Meta immediately; OCR can take a minute and Meta
+    # retries (duplicating replies) if we make it wait.
     data = request.get_json(force=True, silent=True) or {}
     try:
         value = data["entry"][0]["changes"][0]["value"]
-        messages = value.get("messages", [])
-        for msg in messages:
-            sender = msg["from"]
-            mtype = msg.get("type")
-            if mtype == "text":
-                handle_text(sender, msg["text"].get("body", ""))
-            elif mtype == "document":
-                handle_document(sender, msg["document"])
-            elif mtype == "image":
-                handle_image(sender, msg["image"])
-            else:
-                send_text(
-                    sender,
-                    "Me PDF aur invoice ki photo process karta hoon. "
-                    "Apni PDF ya photo bhej dein ya HELP likhein.",
-                )
+        for msg in value.get("messages", []):
+            mid = msg.get("id", "")
+            with _seen_lock:
+                if mid in _seen_ids:
+                    continue
+                _seen_ids.add(mid)
+            threading.Thread(target=_process, args=(msg,), daemon=True).start()
     except Exception as exc:
         print("WEBHOOK ERROR:", exc)
     return jsonify({"ok": True})
