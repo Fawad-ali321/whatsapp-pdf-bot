@@ -29,6 +29,7 @@ GRAPH = "https://graph.facebook.com/v21.0"
 app = Flask(__name__)
 _seen_ids = set()
 _seen_lock = threading.Lock()
+_process_lock = threading.Lock()  # one OCR job at a time (512MB RAM)
 
 
 def _headers(json_only=True):
@@ -233,7 +234,10 @@ def incoming():
                 if mid in _seen_ids:
                     continue
                 _seen_ids.add(mid)
-            threading.Thread(target=_process, args=(msg,), daemon=True).start()
+            def _run(m=msg):
+                with _process_lock:
+                    _process(m)
+            threading.Thread(target=_run, daemon=True).start()
     except Exception as exc:
         print("WEBHOOK ERROR:", exc)
     return jsonify({"ok": True})

@@ -148,7 +148,7 @@ def ocr_pdf_lines(pdf_path):
     doc = fitz.open(pdf_path)
     pages = len(doc)
     for pno, page in enumerate(doc, start=1):
-        pix = page.get_pixmap(dpi=250)
+        pix = page.get_pixmap(dpi=180)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         for ln in _ocr_image_lines(img):
             page_lines.append((pno, ln))
@@ -159,9 +159,13 @@ def ocr_pdf_lines(pdf_path):
 def ocr_image_lines(image_path):
     from PIL import Image
     img = Image.open(image_path)
-    if img.width < 1500:  # upscale small photos for OCR accuracy
-        scale = 1500 / img.width
-        img = img.resize((1500, int(img.height * scale)))
+    # Keep within 1200-1600px wide: OCR accuracy vs free-tier memory.
+    if img.width < 1200:
+        scale = 1200 / img.width
+        img = img.resize((1200, int(img.height * scale)))
+    elif img.width > 1600:
+        scale = 1600 / img.width
+        img = img.resize((1600, int(img.height * scale)))
     return [(1, ln) for ln in _ocr_image_lines(img)], 1
 
 
