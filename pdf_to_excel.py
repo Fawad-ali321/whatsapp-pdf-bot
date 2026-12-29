@@ -286,11 +286,11 @@ def ocr_image_lines(image_path):
     # Keep the long side within 1200-1600px: OCR accuracy vs free RAM.
     # (Long side, not width, so sideways photos stay light too.)
     long_side = max(img.width, img.height)
-    if long_side < 1200:
-        scale = 1200 / long_side
+    if long_side < 1000:
+        scale = 1000 / long_side
         img = img.resize((int(img.width * scale), int(img.height * scale)))
-    elif long_side > 1400:
-        scale = 1400 / long_side
+    elif long_side > 1150:
+        scale = 1150 / long_side
         img = img.resize((int(img.width * scale), int(img.height * scale)))
     # Gentle contrast + sharpness helps faded scans and phone photos.
     img = ImageOps.autocontrast(img.convert("RGB"), cutoff=1)
