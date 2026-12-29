@@ -1,5 +1,11 @@
 """Advanced PDF/photo -> Excel extraction used by the WhatsApp bot.
 
+LIGHT VERSION (28 Dec 2026): the previous version peaked at ~591MB
+on the sample invoice photo, over Render free plan's 512MB limit,
+so the bot was restarted mid-OCR and no Excel ever came back.
+Changes: no pandas (openpyxl writes the file directly), pdfplumber
+imported only for PDFs, OCR capped to 1 thread and smaller images.
+
 Strategy:
   1. Text PDF: real tables (pdfplumber), else line-based rows with
      Description / Qty / Unit Price / Amount columns.
@@ -11,11 +17,9 @@ Strategy:
 
 Returns a dict with rows/pages/note for the reply message.
 """
+import gc
 import os
 import re
-
-import pdfplumber
-import pandas as pd
 
 SUBTOTAL_RE = re.compile(r"Subtotal:?\s*([\d,]+\.\d{2})", re.I)
 TAX_RE = re.compile(r"Tax.*?:?\s*([\d,]+\.\d{2})", re.I)
@@ -25,6 +29,7 @@ AMOUNT_RE = re.compile(r"([\d,]+\.\d{2})\s*$")
 ITEM_RE = re.compile(
     r"^(.+?)\s+(\d+(?:\.\d+)?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})$"
 )
+SUMMARY_RE = re.compile(r"subtotal|tax|total", re.I)
 
 _ocr_engine = None
 
@@ -72,6 +77,7 @@ def rows_from_lines(page_lines):
 
 
 def extract_tables(pdf_path):
+    import pdfplumber
     rows = []
     with pdfplumber.open(pdf_path) as pdf:
         pages = len(pdf.pages)
@@ -93,6 +99,7 @@ def extract_tables(pdf_path):
 
 
 def extract_text_lines(pdf_path):
+    import pdfplumber
     page_lines = []
     with pdfplumber.open(pdf_path) as pdf:
         pages = len(pdf.pages)
@@ -106,7 +113,15 @@ def _get_ocr():
     global _ocr_engine
     if _ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        _ocr_engine = RapidOCR()
+        # 1 thread + smaller detection image = far less RAM on the
+        # free plan's single shared CPU; accuracy checked on the
+        # sample invoice photo (still MATCH).
+        _ocr_engine = RapidOCR(
+            intra_op_num_threads=1,
+            inter_op_num_threads=1,
+            max_side_len=1500,
+            det_limit_side_len=640,
+        )
     return _ocr_engine
 
 
@@ -140,6 +155,17 @@ def _ocr_image_lines(img):
     return out
 
 
+def _fit_width(img, max_w=1400, min_w=1100):
+    """Keep the image wide enough for OCR, small enough for 512MB."""
+    if img.width > max_w:
+        scale = max_w / img.width
+        img = img.resize((max_w, int(img.height * scale)))
+    elif img.width < min_w:
+        scale = min_w / img.width
+        img = img.resize((min_w, int(img.height * scale)))
+    return img
+
+
 def ocr_pdf_lines(pdf_path):
     """Render each PDF page to an image and OCR it."""
     import fitz  # PyMuPDF
@@ -148,10 +174,13 @@ def ocr_pdf_lines(pdf_path):
     doc = fitz.open(pdf_path)
     pages = len(doc)
     for pno, page in enumerate(doc, start=1):
-        pix = page.get_pixmap(dpi=180)
+        pix = page.get_pixmap(dpi=150)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        img = _fit_width(img)
         for ln in _ocr_image_lines(img):
             page_lines.append((pno, ln))
+        del img, pix
+        gc.collect()
     doc.close()
     return page_lines, pages
 
@@ -159,14 +188,11 @@ def ocr_pdf_lines(pdf_path):
 def ocr_image_lines(image_path):
     from PIL import Image
     img = Image.open(image_path)
-    # Keep within 1200-1600px wide: OCR accuracy vs free-tier memory.
-    if img.width < 1200:
-        scale = 1200 / img.width
-        img = img.resize((1200, int(img.height * scale)))
-    elif img.width > 1600:
-        scale = 1600 / img.width
-        img = img.resize((1600, int(img.height * scale)))
-    return [(1, ln) for ln in _ocr_image_lines(img)], 1
+    img = _fit_width(img)
+    lines = _ocr_image_lines(img)
+    del img
+    gc.collect()
+    return [(1, ln) for ln in lines], 1
 
 
 def find_totals(page_lines):
@@ -181,39 +207,42 @@ def find_totals(page_lines):
 
 
 def _write_excel(rows, page_lines, pages, method, xlsx_path):
-    df = pd.DataFrame(rows)
+    from openpyxl import Workbook
     totals = find_totals(page_lines)
     note = f"Extraction: {method}."
-    verif_df = None
-    if totals.get("total") is not None and "amount" in df.columns and len(df):
-        labels = (df["description"].astype(str)
-                  if "description" in df.columns
-                  else pd.Series([""] * len(df)))
-        is_summary = labels.str.contains(
-            r"subtotal|tax|total", case=False, regex=True)
-        nums = pd.to_numeric(
-            df.loc[~is_summary, "amount"].astype(str)
-            .str.replace(",", "", regex=False),
-            errors="coerce",
-        ).fillna(0)
-        computed = round(float(nums.sum()) + totals.get("tax", 0), 2)
+    verif = None
+    if totals.get("total") is not None and rows and "amount" in rows[0]:
+        computed = 0.0
+        for row in rows:
+            if SUMMARY_RE.search(str(row.get("description", ""))):
+                continue
+            try:
+                computed += float(str(row.get("amount", "")).replace(",", ""))
+            except (TypeError, ValueError):
+                pass
+        computed = round(computed + totals.get("tax", 0), 2)
         stated = totals["total"]
         status = "MATCH" if abs(computed - stated) < 0.01 else "MISMATCH"
-        verif_df = pd.DataFrame([{
-            "stated_total": stated,
-            "computed_total": computed,
-            "difference": round(stated - computed, 2),
-            "status": status,
-        }])
+        verif = [stated, computed, round(stated - computed, 2), status]
         note += f" Total verification: {status}."
         if status == "MISMATCH":
             note += " Please double-check the highlighted totals."
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Extracted_Data"
+    if rows:
+        headers = list(rows[0].keys())
+        ws.append(headers)
+        for row in rows:
+            ws.append([row.get(h, "") for h in headers])
+    if verif is not None:
+        vs = wb.create_sheet("Verification")
+        vs.append(["stated_total", "computed_total", "difference", "status"])
+        vs.append(verif)
     os.makedirs(os.path.dirname(os.path.abspath(xlsx_path)), exist_ok=True)
-    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Extracted_Data", index=False)
-        if verif_df is not None:
-            verif_df.to_excel(writer, sheet_name="Verification", index=False)
-    return {"rows": len(df), "pages": pages, "note": note}
+    wb.save(xlsx_path)
+    return {"rows": len(rows), "pages": pages, "note": note}
 
 
 def pdf_to_excel(pdf_path, xlsx_path):
