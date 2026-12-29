@@ -109,7 +109,7 @@ def upload_media(path):
 
 WELCOME = (
     "Assalam-o-Alaikum! PDF-to-Excel bot hazir hai.\n\n"
-    "Bas apni PDF ya invoice ki photo isi chat me bhej dein — "
+    "Bas apni PDF (text ya scanned) ya kisi document ki photo isi chat me bhej dein — "
     "mein usay Excel (.xlsx) bana kar wapas bhej dunga.\n\n"
     "Commands:\n"
     "• PDF ya photo bhejein = Excel hasil karein\n"
@@ -136,8 +136,13 @@ def handle_text(sender, body):
 
 def handle_document(sender, doc):
     filename = doc.get("filename", "file.pdf")
-    if not filename.lower().endswith(".pdf"):
-        send_text(sender, "Sirf PDF file bhejein, mein usi ko Excel me badalta hoon.")
+    lower = filename.lower()
+    if lower.endswith((".jpg", ".jpeg", ".png", ".webp")):
+        # Photo sent as a document (full quality) — same OCR path.
+        handle_image(sender, doc)
+        return
+    if not lower.endswith(".pdf"):
+        send_text(sender, "PDF ya invoice ki photo bhejein, mein usi ko Excel me badalta hoon.")
         return
     send_text(sender, "PDF mil gayi. Excel ban raha hai, 1 minute...")
     pdf_path = xlsx_path = None

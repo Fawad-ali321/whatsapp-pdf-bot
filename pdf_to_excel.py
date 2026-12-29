@@ -1,11 +1,5 @@
 """Advanced PDF/photo -> Excel extraction used by the WhatsApp bot.
 
-LIGHT VERSION (28 Dec 2026): the previous version peaked at ~591MB
-on the sample invoice photo, over Render free plan's 512MB limit,
-so the bot was restarted mid-OCR and no Excel ever came back.
-Changes: no pandas (openpyxl writes the file directly), pdfplumber
-imported only for PDFs, OCR capped to 1 thread and smaller images.
-
 Strategy:
   1. Text PDF: real tables (pdfplumber), else line-based rows with
      Description / Qty / Unit Price / Amount columns.
@@ -17,9 +11,11 @@ Strategy:
 
 Returns a dict with rows/pages/note for the reply message.
 """
-import gc
 import os
 import re
+
+import pdfplumber
+import pandas as pd
 
 SUBTOTAL_RE = re.compile(r"Subtotal:?\s*([\d,]+\.\d{2})", re.I)
 TAX_RE = re.compile(r"Tax.*?:?\s*([\d,]+\.\d{2})", re.I)
@@ -29,7 +25,6 @@ AMOUNT_RE = re.compile(r"([\d,]+\.\d{2})\s*$")
 ITEM_RE = re.compile(
     r"^(.+?)\s+(\d+(?:\.\d+)?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})$"
 )
-SUMMARY_RE = re.compile(r"subtotal|tax|total", re.I)
 
 _ocr_engine = None
 
@@ -47,8 +42,25 @@ def _clean_ocr_number(text):
     return re.sub(r"[\dOoIlS][\dOoIlS,]*\.\d{2}", fix, text)
 
 
+def _fix_spacing(text):
+    """OCR often glues words: Ballpens -> Ball pens is unknowable, but
+    camelCase and letter/digit joins can be separated safely."""
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+    text = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", text)
+    text = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+NUM_TOKEN = re.compile(r"^-?[\d,]+(?:\.\d+)?$")
+
+
 def rows_from_lines(page_lines):
-    """page_lines: list of (page_no, line_text) -> row dicts."""
+    """page_lines: list of (page_no, line_text) -> row dicts.
+
+    Invoice lines map to Description/Qty/Unit Price/Amount. Any other
+    table line (report, statement) keeps its trailing numbers in
+    separate columns too, instead of one glued description cell.
+    """
     rows = []
     for pno, ln in page_lines:
         ln = _clean_ocr_number(ln.strip())
@@ -59,25 +71,32 @@ def rows_from_lines(page_lines):
             desc, qty, unit, amount = item.groups()
             rows.append({
                 "page": pno,
-                "description": desc.strip(),
+                "description": _fix_spacing(desc.strip()),
                 "qty": float(qty),
                 "unit_price": _num(unit),
                 "amount": _num(amount),
             })
             continue
-        m = AMOUNT_RE.search(ln)
-        rows.append({
-            "page": pno,
-            "description": ln,
-            "qty": "",
-            "unit_price": "",
-            "amount": _num(m.group(1)) if m else "",
-        })
+        tokens = ln.split()
+        nums = []
+        while tokens and NUM_TOKEN.match(tokens[-1]) and len(nums) < 6:
+            nums.insert(0, _num(tokens.pop()))
+        desc = _fix_spacing(" ".join(tokens)) if tokens else ln
+        row = {"page": pno, "description": desc,
+               "qty": "", "unit_price": "", "amount": ""}
+        if len(nums) == 1:
+            row["amount"] = nums[0]
+        elif len(nums) >= 2:
+            row["qty"], row["unit_price"], row["amount"] = (
+                nums[-3] if len(nums) >= 3 else "",
+                nums[-2], nums[-1])
+            for i, extra in enumerate(nums[:-3]):
+                row[f"extra{i+1}"] = extra
+        rows.append(row)
     return rows
 
 
 def extract_tables(pdf_path):
-    import pdfplumber
     rows = []
     with pdfplumber.open(pdf_path) as pdf:
         pages = len(pdf.pages)
@@ -99,7 +118,6 @@ def extract_tables(pdf_path):
 
 
 def extract_text_lines(pdf_path):
-    import pdfplumber
     page_lines = []
     with pdfplumber.open(pdf_path) as pdf:
         pages = len(pdf.pages)
@@ -113,22 +131,112 @@ def _get_ocr():
     global _ocr_engine
     if _ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        # 1 thread + smaller detection image = far less RAM on the
-        # free plan's single shared CPU; accuracy checked on the
-        # sample invoice photo (still MATCH).
-        _ocr_engine = RapidOCR(
-            intra_op_num_threads=1,
-            inter_op_num_threads=1,
-            max_side_len=1500,
-            det_limit_side_len=640,
-        )
+        _ocr_engine = RapidOCR()
     return _ocr_engine
 
 
-def _ocr_image_lines(img):
-    """OCR one PIL image, group words into lines by vertical position."""
+def _ocr_raw(img):
     import numpy as np
     result, _ = _get_ocr()(np.array(img.convert("RGB")))
+    return result or []
+
+
+def _is_sideways(result):
+    """True when most OCR boxes are taller than wide (photo rotated 90°)."""
+    tall = wide = 0
+    for box, _text, score in result:
+        if score < 0.5:
+            continue
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        if max(ys) - min(ys) > (max(xs) - min(xs)) * 1.5:
+            tall += 1
+        else:
+            wide += 1
+    return tall >= 3 and tall > wide
+
+
+def _line_score(lines):
+    """Correct orientation: lines start with words, end with numbers."""
+    score = 0
+    for ln in lines:
+        if re.match(r"^[A-Za-z]", ln):
+            score += 1
+        if re.search(r"\d\s*$", ln):
+            score += 2
+    return score
+
+
+def _ocr_image_lines(img):
+    """OCR one PIL image, group words into lines by vertical position.
+
+    Sideways photos (rotated 90°) are detected from OCR box shapes and
+    re-read upright, so a landscape report photographed in portrait
+    still comes out as proper rows.
+    """
+    result = _ocr_raw(img)
+    if _is_sideways(result):
+        import gc
+        best_lines, best_score = [], -1
+        for angle in (90, -90):
+            rotated = img.rotate(angle, expand=True)
+            lines = _lines_from_result(_ocr_raw(rotated))
+            del rotated
+            gc.collect()  # free-tier RAM: one OCR pass at a time
+            score = _line_score(lines)
+            if score > best_score:
+                best_lines, best_score = lines, score
+        return best_lines
+    lines = _lines_from_result(result)
+    # Upside-down photo: almost no line reads word-first/number-last.
+    if len(lines) >= 4 and _line_score(lines) < len(lines):
+        flipped = _lines_from_result(_ocr_raw(img.rotate(180, expand=True)))
+        if _line_score(flipped) > _line_score(lines):
+            lines = flipped
+    # Handwriting / very weak print: local OCR is print-only, so fall
+    # back to OCR.space Engine 3 (handwriting) when a free key is set.
+    if os.environ.get("OCR_SPACE_KEY") and (
+            len(lines) < 4 or _line_score(lines) < len(lines)):
+        cloud = _cloud_ocr_lines(img)
+        if len(cloud) > len(lines):
+            return cloud
+    return lines
+
+
+def _cloud_ocr_lines(img):
+    """OCR.space Engine 3: handwriting + tables. Free key, 1,000/month.
+    Only used when local print OCR is weak, so printed documents never
+    leave the server. Returns [] on any failure (local result stands)."""
+    import io
+    import requests
+    try:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=80)
+        if buf.tell() > 950_000:  # free-tier 1MB limit
+            small = img.resize((img.width * 2 // 3, img.height * 2 // 3))
+            buf = io.BytesIO()
+            small.convert("RGB").save(buf, "JPEG", quality=75)
+        resp = requests.post(
+            "https://api.ocr.space/parse/image",
+            data={"apikey": os.environ["OCR_SPACE_KEY"],
+                  "OCREngine": "3", "isTable": "true", "scale": "true"},
+            files={"file": ("photo.jpg", buf.getvalue(), "image/jpeg")},
+            timeout=90,
+        ).json()
+        text = resp["ParsedResults"][0]["ParsedText"]
+    except Exception as exc:
+        print("CLOUD OCR ERROR:", exc)
+        return []
+    lines = []
+    for ln in text.splitlines():
+        ln = ln.strip().strip("|").replace("|", " ")
+        ln = re.sub(r"\s+", " ", ln).strip(" -")
+        if ln and not re.fullmatch(r"[-: ]+", ln):
+            lines.append(ln)
+    return lines
+
+
+def _lines_from_result(result):
     if not result:
         return []
     words = []
@@ -155,18 +263,7 @@ def _ocr_image_lines(img):
     return out
 
 
-def _fit_width(img, max_w=1400, min_w=1100):
-    """Keep the image wide enough for OCR, small enough for 512MB."""
-    if img.width > max_w:
-        scale = max_w / img.width
-        img = img.resize((max_w, int(img.height * scale)))
-    elif img.width < min_w:
-        scale = min_w / img.width
-        img = img.resize((min_w, int(img.height * scale)))
-    return img
-
-
-def ocr_pdf_lines(pdf_path):
+def ocr_pdf_lines(pdf_path, skip_pages=()):
     """Render each PDF page to an image and OCR it."""
     import fitz  # PyMuPDF
     from PIL import Image
@@ -174,25 +271,32 @@ def ocr_pdf_lines(pdf_path):
     doc = fitz.open(pdf_path)
     pages = len(doc)
     for pno, page in enumerate(doc, start=1):
-        pix = page.get_pixmap(dpi=150)
+        if pno in skip_pages:
+            continue
+        pix = page.get_pixmap(dpi=180)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        img = _fit_width(img)
         for ln in _ocr_image_lines(img):
             page_lines.append((pno, ln))
-        del img, pix
-        gc.collect()
     doc.close()
     return page_lines, pages
 
 
 def ocr_image_lines(image_path):
-    from PIL import Image
-    img = Image.open(image_path)
-    img = _fit_width(img)
-    lines = _ocr_image_lines(img)
-    del img
-    gc.collect()
-    return [(1, ln) for ln in lines], 1
+    from PIL import Image, ImageOps, ImageEnhance
+    img = ImageOps.exif_transpose(Image.open(image_path))
+    # Keep the long side within 1200-1600px: OCR accuracy vs free RAM.
+    # (Long side, not width, so sideways photos stay light too.)
+    long_side = max(img.width, img.height)
+    if long_side < 1200:
+        scale = 1200 / long_side
+        img = img.resize((int(img.width * scale), int(img.height * scale)))
+    elif long_side > 1400:
+        scale = 1400 / long_side
+        img = img.resize((int(img.width * scale), int(img.height * scale)))
+    # Gentle contrast + sharpness helps faded scans and phone photos.
+    img = ImageOps.autocontrast(img.convert("RGB"), cutoff=1)
+    img = ImageEnhance.Sharpness(img).enhance(1.5)
+    return [(1, ln) for ln in _ocr_image_lines(img)], 1
 
 
 def find_totals(page_lines):
@@ -207,54 +311,58 @@ def find_totals(page_lines):
 
 
 def _write_excel(rows, page_lines, pages, method, xlsx_path):
-    from openpyxl import Workbook
+    df = pd.DataFrame(rows)
     totals = find_totals(page_lines)
     note = f"Extraction: {method}."
-    verif = None
-    if totals.get("total") is not None and rows and "amount" in rows[0]:
-        computed = 0.0
-        for row in rows:
-            if SUMMARY_RE.search(str(row.get("description", ""))):
-                continue
-            try:
-                computed += float(str(row.get("amount", "")).replace(",", ""))
-            except (TypeError, ValueError):
-                pass
-        computed = round(computed + totals.get("tax", 0), 2)
+    verif_df = None
+    if totals.get("total") is not None and "amount" in df.columns and len(df):
+        labels = (df["description"].astype(str)
+                  if "description" in df.columns
+                  else pd.Series([""] * len(df)))
+        is_summary = labels.str.contains(
+            r"subtotal|tax|total", case=False, regex=True)
+        nums = pd.to_numeric(
+            df.loc[~is_summary, "amount"].astype(str)
+            .str.replace(",", "", regex=False),
+            errors="coerce",
+        ).fillna(0)
+        computed = round(float(nums.sum()) + totals.get("tax", 0), 2)
         stated = totals["total"]
         status = "MATCH" if abs(computed - stated) < 0.01 else "MISMATCH"
-        verif = [stated, computed, round(stated - computed, 2), status]
+        verif_df = pd.DataFrame([{
+            "stated_total": stated,
+            "computed_total": computed,
+            "difference": round(stated - computed, 2),
+            "status": status,
+        }])
         note += f" Total verification: {status}."
         if status == "MISMATCH":
             note += " Please double-check the highlighted totals."
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Extracted_Data"
-    if rows:
-        headers = list(rows[0].keys())
-        ws.append(headers)
-        for row in rows:
-            ws.append([row.get(h, "") for h in headers])
-    if verif is not None:
-        vs = wb.create_sheet("Verification")
-        vs.append(["stated_total", "computed_total", "difference", "status"])
-        vs.append(verif)
     os.makedirs(os.path.dirname(os.path.abspath(xlsx_path)), exist_ok=True)
-    wb.save(xlsx_path)
-    return {"rows": len(rows), "pages": pages, "note": note}
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Extracted_Data", index=False, header=False)
+        if verif_df is not None:
+            verif_df.to_excel(writer, sheet_name="Verification", index=False, header=False)
+        _format_workbook(writer.book)
+    return {"rows": len(df), "pages": pages, "note": note}
 
 
 def pdf_to_excel(pdf_path, xlsx_path):
     page_lines, pages = extract_text_lines(pdf_path)
-    has_text = any(ln.strip() for _, ln in page_lines)
-    if has_text:
+    text_pages = {p for p, ln in page_lines if ln.strip()}
+    if text_pages:
         rows, _ = extract_tables(pdf_path)
-        if rows and "description" not in rows[0]:
+        if rows and "description" not in rows[0] and len(text_pages) == pages:
             # Real table found: keep its own columns.
             return _write_excel(rows, page_lines, pages, "tables", xlsx_path)
+        method = "text"
+        if len(text_pages) < pages:
+            # Mixed PDF: OCR only the scanned pages, keep text pages exact.
+            ocr_lines, _ = ocr_pdf_lines(pdf_path, skip_pages=text_pages)
+            page_lines = sorted(page_lines + ocr_lines)
+            method = "text + OCR (scanned pages)"
         rows = rows_from_lines(page_lines)
-        return _write_excel(rows, page_lines, pages, "text", xlsx_path)
+        return _write_excel(rows, page_lines, pages, method, xlsx_path)
     # Scanned PDF: no text layer, OCR every page.
     page_lines, pages = ocr_pdf_lines(pdf_path)
     rows = rows_from_lines(page_lines)
@@ -265,3 +373,28 @@ def image_to_excel(image_path, xlsx_path):
     page_lines, pages = ocr_image_lines(image_path)
     rows = rows_from_lines(page_lines)
     return _write_excel(rows, page_lines, pages, "OCR (photo)", xlsx_path)
+
+
+def _format_workbook(wb):
+    """Clean professional sheet: fitted columns, thin borders,
+    right-aligned numbers with thousand separators, print-ready."""
+    from openpyxl.styles import Border, Side, Alignment
+    thin = Border(*[Side(style="thin", color="D9D9D9")] * 4)
+    for ws in wb.worksheets:
+        widths = {}
+        for row in ws.iter_rows():
+            for cell in row:
+                cell.border = thin
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = "#,##0" if float(cell.value).is_integer() else "#,##0.00"
+                    cell.alignment = Alignment(horizontal="right")
+                text = str(cell.value or "")
+                widths[cell.column_letter] = max(
+                    widths.get(cell.column_letter, 10), min(len(text) + 2, 60))
+        for col, w in widths.items():
+            ws.column_dimensions[col].width = w
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.print_title_rows = None
