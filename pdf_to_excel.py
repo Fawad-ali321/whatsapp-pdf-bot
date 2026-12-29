@@ -15,7 +15,6 @@ import os
 import re
 
 import pdfplumber
-import pandas as pd
 
 SUBTOTAL_RE = re.compile(r"Subtotal:?\s*([\d,]+\.\d{2})", re.I)
 TAX_RE = re.compile(r"Tax.*?:?\s*([\d,]+\.\d{2})", re.I)
@@ -311,40 +310,46 @@ def find_totals(page_lines):
 
 
 def _write_excel(rows, page_lines, pages, method, xlsx_path):
-    df = pd.DataFrame(rows)
+    """Write rows with openpyxl directly (no pandas: keeps the free
+    Render instance light). No header row, per owner request."""
+    from openpyxl import Workbook
     totals = find_totals(page_lines)
     note = f"Extraction: {method}."
-    verif_df = None
-    if totals.get("total") is not None and "amount" in df.columns and len(df):
-        labels = (df["description"].astype(str)
-                  if "description" in df.columns
-                  else pd.Series([""] * len(df)))
-        is_summary = labels.str.contains(
-            r"subtotal|tax|total", case=False, regex=True)
-        nums = pd.to_numeric(
-            df.loc[~is_summary, "amount"].astype(str)
-            .str.replace(",", "", regex=False),
-            errors="coerce",
-        ).fillna(0)
-        computed = round(float(nums.sum()) + totals.get("tax", 0), 2)
+    verif = None
+    if totals.get("total") is not None and rows and "amount" in rows[0]:
+        computed = 0.0
+        for r in rows:
+            label = str(r.get("description", "")).lower()
+            if any(k in label for k in ("subtotal", "tax", "total")):
+                continue
+            try:
+                computed += float(r.get("amount") or 0)
+            except (TypeError, ValueError):
+                pass
+        computed = round(computed + totals.get("tax", 0), 2)
         stated = totals["total"]
         status = "MATCH" if abs(computed - stated) < 0.01 else "MISMATCH"
-        verif_df = pd.DataFrame([{
-            "stated_total": stated,
-            "computed_total": computed,
-            "difference": round(stated - computed, 2),
-            "status": status,
-        }])
+        verif = [stated, computed, round(stated - computed, 2), status]
         note += f" Total verification: {status}."
         if status == "MISMATCH":
             note += " Please double-check the highlighted totals."
+    # Column order: page, description, qty, unit_price, amount, extras...
+    cols = []
+    for r in rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Extracted_Data"
+    for r in rows:
+        ws.append([r.get(c, "") for c in cols])
+    if verif is not None:
+        wb.create_sheet("Verification").append(verif)
+    _format_workbook(wb)
     os.makedirs(os.path.dirname(os.path.abspath(xlsx_path)), exist_ok=True)
-    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Extracted_Data", index=False, header=False)
-        if verif_df is not None:
-            verif_df.to_excel(writer, sheet_name="Verification", index=False, header=False)
-        _format_workbook(writer.book)
-    return {"rows": len(df), "pages": pages, "note": note}
+    wb.save(xlsx_path)
+    return {"rows": len(rows), "pages": pages, "note": note}
 
 
 def pdf_to_excel(pdf_path, xlsx_path):
