@@ -120,9 +120,9 @@ WELCOME = (
 
 PRICE = (
     "SheetWala Pricing:\n"
-    "• 1-10 pages: $10\n"
-    "• 11-50 pages: $40\n"
-    "• 50+ pages / bulk: $120\n\n"
+    "• 1-10 pages: Rs. 500\n"
+    "• 11-50 pages: Rs. 1,500\n"
+    "• 50+ pages / bulk: Rs. 3,000\n\n"
     "Your file is delivered right after payment."
 )
 
