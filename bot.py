@@ -108,21 +108,21 @@ def upload_media(path):
 
 
 WELCOME = (
-    "Assalam-o-Alaikum! PDF-to-Excel bot hazir hai.\n\n"
-    "Bas apni PDF (text ya scanned) ya kisi document ki photo isi chat me bhej dein — "
-    "mein usay Excel (.xlsx) bana kar wapas bhej dunga.\n\n"
+    "Hello! This is SheetWala.\n\n"
+    "Send your PDF (text or scanned) or a photo of any document in this chat, "
+    "and I will convert it into a clean Excel (.xlsx) file and send it back.\n\n"
     "Commands:\n"
-    "• PDF ya photo bhejein = Excel hasil karein\n"
-    "• HELP = ye message dobara\n"
-    "• PRICE = rates ki maloomat"
+    "• Send a PDF or photo = get your Excel file\n"
+    "• HELP = see this message again\n"
+    "• PRICE = pricing information"
 )
 
 PRICE = (
-    "Rates:\n"
+    "SheetWala Pricing:\n"
     "• 1-10 pages: $10\n"
     "• 11-50 pages: $40\n"
     "• 50+ pages / bulk: $120\n\n"
-    "Payment ke baad file foran mil jayegi."
+    "Your file is delivered right after payment."
 )
 
 
@@ -142,9 +142,9 @@ def handle_document(sender, doc):
         handle_image(sender, doc)
         return
     if not lower.endswith(".pdf"):
-        send_text(sender, "PDF ya invoice ki photo bhejein, mein usi ko Excel me badalta hoon.")
+        send_text(sender, "Please send a PDF or a photo of your invoice, and I will convert it to Excel.")
         return
-    send_text(sender, "PDF mil gayi. Excel ban raha hai, 1 minute...")
+    send_text(sender, "PDF received. Converting it to Excel, please wait a moment...")
     pdf_path = xlsx_path = None
     try:
         pdf_path = download_media(doc["id"])
@@ -152,7 +152,7 @@ def handle_document(sender, doc):
         info = pdf_to_excel(pdf_path, xlsx_path)
         media_id = upload_media(xlsx_path)
         caption = (
-            f"Ho gaya! {info['rows']} rows, {info['pages']} pages.\n"
+            f"Done! {info['rows']} rows, {info['pages']} pages.\n"
             f"{info['note']}"
         )
         out_name = os.path.splitext(os.path.basename(filename))[0] + ".xlsx"
@@ -160,8 +160,8 @@ def handle_document(sender, doc):
     except Exception as exc:  # keep the bot alive, tell the user
         send_text(
             sender,
-            "Maazrat, is PDF se data nahi nikal saka. "
-            "Koi aur PDF bhej kar dekhein.",
+            "Sorry, I could not extract data from this PDF. "
+            "Please try sending another PDF.",
         )
         print("ERROR:", exc)
     finally:
@@ -171,7 +171,7 @@ def handle_document(sender, doc):
 
 
 def handle_image(sender, image):
-    send_text(sender, "Photo mil gayi. OCR se parh kar Excel ban raha hai, 1 minute...")
+    send_text(sender, "Photo received. Reading it and building your Excel file, please wait a moment...")
     img_path = xlsx_path = None
     try:
         img_path = download_media(image["id"], suffix=".jpg")
@@ -179,15 +179,15 @@ def handle_image(sender, image):
         info = image_to_excel(img_path, xlsx_path)
         media_id = upload_media(xlsx_path)
         caption = (
-            f"Ho gaya! {info['rows']} rows.\n"
+            f"Done! {info['rows']} rows.\n"
             f"{info['note']}"
         )
         send_document(sender, media_id, "photo-data.xlsx", caption)
     except Exception as exc:
         send_text(
             sender,
-            "Maazrat, is photo se data nahi parh saka. "
-            "Saaf, seedhi photo bhej kar dekhein.",
+            "Sorry, I could not read data from this photo. "
+            "Please try a clear, straight photo.",
         )
         print("IMAGE ERROR:", exc)
     finally:
@@ -219,8 +219,8 @@ def _process(msg):
         else:
             send_text(
                 sender,
-                "Me PDF aur invoice ki photo process karta hoon. "
-                "Apni PDF ya photo bhej dein ya HELP likhein.",
+                "I process PDFs and invoice photos. "
+                "Please send your PDF or photo, or type HELP.",
             )
     except Exception as exc:
         print("PROCESS ERROR:", exc)
