@@ -9,6 +9,7 @@ What it does:
 Setup: copy .env.example to .env, fill the 3 values,
 then follow SETUP_URDU.md (numbered steps, no CLI needed).
 """
+import json
 import os
 import tempfile
 import threading
@@ -114,7 +115,7 @@ WELCOME = (
     "Commands:\n"
     "• Send a PDF or photo = get your Excel file\n"
     "• HELP = see this message again\n"
-    "• PRICE = pricing information"
+    "• PRICE = pricing information\n\nYour first 2 conversions are free."
 )
 
 PRICE = (
@@ -126,9 +127,64 @@ PRICE = (
 )
 
 
+FREE_LIMIT = 2
+PAYMENT_INFO = os.environ.get("PAYMENT_INFO", "")
+UNLOCK_CODE = os.environ.get("UNLOCK_CODE", "")
+OWNER_NUMBERS = {n.strip() for n in os.environ.get("OWNER_NUMBERS", "").split(",") if n.strip()}
+_USAGE_FILE = os.path.join(tempfile.gettempdir(), "sheetwala_usage.json")
+_usage_lock = threading.Lock()
+
+
+def _usage():
+    try:
+        with open(_USAGE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_usage(data):
+    try:
+        with open(_USAGE_FILE, "w") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def check_trial(sender):
+    """True if this sender may convert now; otherwise sends payment message."""
+    if sender in OWNER_NUMBERS:
+        return True
+    with _usage_lock:
+        data = _usage()
+        rec = data.get(sender, {"used": 0, "unlocked": False})
+        if rec.get("unlocked") or rec.get("used", 0) < FREE_LIMIT:
+            rec["used"] = rec.get("used", 0) + 1
+            data[sender] = rec
+            _save_usage(data)
+            return True
+    msg = (
+        "Your 2 free conversions are complete.\n\n"
+        + PRICE + "\n\n"
+    )
+    if PAYMENT_INFO:
+        msg += "To continue, please pay here:\n" + PAYMENT_INFO + "\n\n"
+    msg += "After payment, send your payment screenshot here and you will receive an unlock code."
+    send_text(sender, msg)
+    return False
+
+
 def handle_text(sender, body):
     text = (body or "").strip().lower()
-    if text in ("price", "rates", "rate"):
+    if UNLOCK_CODE and text == UNLOCK_CODE.strip().lower():
+        with _usage_lock:
+            data = _usage()
+            rec = data.get(sender, {"used": 0})
+            rec["unlocked"] = True
+            data[sender] = rec
+            _save_usage(data)
+        send_text(sender, "Thank you! Your SheetWala access is now unlocked. Please send your PDF or photo.")
+    elif text in ("price", "rates", "rate"):
         send_text(sender, PRICE)
     else:
         send_text(sender, WELCOME)
@@ -143,6 +199,8 @@ def handle_document(sender, doc):
         return
     if not lower.endswith(".pdf"):
         send_text(sender, "Please send a PDF or a photo of your invoice, and I will convert it to Excel.")
+        return
+    if not check_trial(sender):
         return
     send_text(sender, "PDF received. Converting it to Excel, please wait a moment...")
     pdf_path = xlsx_path = None
@@ -171,6 +229,8 @@ def handle_document(sender, doc):
 
 
 def handle_image(sender, image):
+    if not check_trial(sender):
+        return
     send_text(sender, "Photo received. Reading it and building your Excel file, please wait a moment...")
     img_path = xlsx_path = None
     try:
