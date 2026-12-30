@@ -1,343 +1,231 @@
-"""WhatsApp PDF-to-Excel bot.
-
-Powered by the official WhatsApp Business Cloud API (free tier).
-What it does:
-  1. Receives a PDF document sent to your WhatsApp number.
-  2. Extracts tables / line items from the PDF.
-  3. Sends back a verified Excel (.xlsx) file.
-
-Setup: copy .env.example to .env, fill the 3 values,
-then follow SETUP_URDU.md (numbered steps, no CLI needed).
-"""
-import json
+"""SheetWala: WhatsApp PDF/photo to Excel bot (official WhatsApp Cloud API)."""
+import hashlib
+import hmac
+import logging
 import os
+import queue
+import re
 import tempfile
 import threading
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request
+from flask import Flask, abort, request
 
-from pdf_to_excel import pdf_to_excel, image_to_excel
+from converter import ConversionError, convert
+from store import Store
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("sheetwala")
 
-WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
-PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
-VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "fawad123")
-GRAPH = "https://graph.facebook.com/v21.0"
 
+def env(name, default=None):
+    value = os.environ.get(name, default)
+    if value is None or (default is None and not value):
+        raise RuntimeError(f"Missing required setting: {name}")
+    return value
+
+
+TOKEN, PHONE_ID = env("WHATSAPP_TOKEN"), env("PHONE_NUMBER_ID")
+APP_SECRET, VERIFY_TOKEN = env("APP_SECRET"), env("VERIFY_TOKEN")
+OWNERS = {re.sub(r"\D", "", n) for n in env("OWNER_NUMBERS").split(",") if n.strip()}
+GRAPH = f"https://graph.facebook.com/{env('GRAPH_VERSION', 'v26.0')}"
+BRAND = env("BRAND_NAME", "SheetWala")
+PRICE_TEXT = env("PRICE_TEXT", "Contact us for pricing.").replace("\\n", "\n")
+PAYMENT_INFO = env("PAYMENT_INFO", "").replace("\\n", "\n")
+TRIAL = int(env("TRIAL_LIMIT", "5"))
+MAX_PAGES = int(env("MAX_PAGES", "10"))
+MAX_MB = int(env("MAX_FILE_MB", "8"))
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+store = Store(env("DATABASE_URL", ""), env("DB_PATH", "sheetwala.db"), TRIAL)
+jobs = queue.Queue(maxsize=20)
 app = Flask(__name__)
-_seen_ids = set()
-_seen_lock = threading.Lock()
-_process_lock = threading.Lock()  # one OCR job at a time (512MB RAM)
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
 
-def _headers(json_only=True):
-    h = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
-    if json_only:
-        h["Content-Type"] = "application/json"
-    return h
+def api(method, url, **kwargs):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    response = requests.request(method, url, headers=headers, timeout=60, **kwargs)
+    response.raise_for_status()
+    return response
 
 
-def api_url(path=""):
-    return f"{GRAPH}/{PHONE_NUMBER_ID}{path}"
+def send(to, kind, content):
+    api("POST", f"{GRAPH}/{PHONE_ID}/messages",
+        json={"messaging_product": "whatsapp", "to": to, "type": kind, kind: content})
 
 
-def send_text(to, body):
-    requests.post(
-        api_url("/messages"),
-        headers=_headers(),
-        json={
-            "messaging_product": "whatsapp",
-            "to": to,
-            "type": "text",
-            "text": {"body": body},
-        },
-        timeout=30,
-    )
-
-
-def send_document(to, media_id, filename, caption=""):
-    requests.post(
-        api_url("/messages"),
-        headers=_headers(),
-        json={
-            "messaging_product": "whatsapp",
-            "to": to,
-            "type": "document",
-            "document": {
-                "id": media_id,
-                "filename": filename,
-                "caption": caption,
-            },
-        },
-        timeout=30,
-    )
-
-
-def download_media(media_id, suffix=".pdf"):
-    """Download a WhatsApp media file, return local temp path."""
-    meta = requests.get(
-        f"{GRAPH}/{media_id}", headers=_headers(), timeout=30
-    ).json()
-    file_url = meta["url"]
-    data = requests.get(file_url, headers=_headers(), timeout=120).content
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    tmp.write(data)
-    tmp.close()
-    return tmp.name
-
-
-def upload_media(path):
-    """Upload a file to WhatsApp, return its media id."""
-    with open(path, "rb") as f:
-        resp = requests.post(
-            api_url("/media"),
-            headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
-            files={
-                "file": (
-                    os.path.basename(path),
-                    f,
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-            },
-            data={"messaging_product": "whatsapp"},
-            timeout=120,
-        ).json()
-    return resp["id"]
-
-
-WELCOME = (
-    "Hello! This is SheetWala.\n\n"
-    "Send your PDF (text or scanned) or a photo of any document in this chat, "
-    "and I will convert it into a clean Excel (.xlsx) file and send it back.\n\n"
-    "Commands:\n"
-    "• Send a PDF or photo = get your Excel file\n"
-    "• HELP = see this message again\n"
-    "• PRICE = pricing information\n\nYour first 2 conversions are free."
-)
-
-PRICE = (
-    "SheetWala Pricing:\n"
-    "• 1-10 pages: Rs. 500\n"
-    "• 11-50 pages: Rs. 1,500\n"
-    "• 50+ pages / bulk: Rs. 3,000\n\n"
-    "Your file is delivered right after payment."
-)
-
-
-FREE_LIMIT = 2
-PAYMENT_INFO = os.environ.get("PAYMENT_INFO", "")
-UNLOCK_CODE = os.environ.get("UNLOCK_CODE", "")
-OWNER_NUMBERS = {n.strip() for n in os.environ.get("OWNER_NUMBERS", "").split(",") if n.strip()}
-_USAGE_FILE = os.path.join(tempfile.gettempdir(), "sheetwala_usage.json")
-_usage_lock = threading.Lock()
-# Persistent store (free Upstash Redis) so the free-trial count survives
-# Render restarts/redeploys. Falls back to a local file if not configured.
-UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
-UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
-
-
-def _usage():
-    if UPSTASH_URL and UPSTASH_TOKEN:
-        try:
-            r = requests.get(
-                UPSTASH_URL + "/get/sheetwala_usage",
-                headers={"Authorization": "Bearer " + UPSTASH_TOKEN},
-                timeout=10,
-            )
-            val = r.json().get("result")
-            return json.loads(val) if val else {}
-        except Exception as e:
-            print("USAGE LOAD ERROR:", e)
+def say(to, body):
     try:
-        with open(_USAGE_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return {}
+        send(to, "text", {"body": body})
+    except requests.RequestException as exc:
+        log.warning("Message to ...%s failed: %s", to[-4:], exc)
 
 
-def _save_usage(data):
-    if UPSTASH_URL and UPSTASH_TOKEN:
-        try:
-            requests.post(
-                UPSTASH_URL + "/set/sheetwala_usage",
-                headers={"Authorization": "Bearer " + UPSTASH_TOKEN},
-                data=json.dumps(data),
-                timeout=10,
-            )
-            return
-        except Exception as e:
-            print("USAGE SAVE ERROR:", e)
-    try:
-        with open(_USAGE_FILE, "w") as f:
-            json.dump(data, f)
-    except Exception:
-        pass
+def help_text(phone):
+    u = store.user(phone)
+    return (f"Welcome to {BRAND}!\nSend a PDF or a clear photo and get an Excel file back.\n\n"
+            f"Free conversions left: {u['trial_left']}\nPaid conversions left: {u['credits']}\n"
+            f"Limit: {MAX_PAGES} pages / {MAX_MB} MB per file.\n\n"
+            "Type PRICE, BALANCE or HELP.\nYour files are deleted right after processing.")
 
 
-def check_trial(sender):
-    """True if this sender may convert now; otherwise sends payment message."""
-    if sender in OWNER_NUMBERS:
-        return True
-    with _usage_lock:
-        data = _usage()
-        rec = data.get(sender, {"used": 0, "unlocked": False})
-        if rec.get("unlocked") or rec.get("used", 0) < FREE_LIMIT:
-            rec["used"] = rec.get("used", 0) + 1
-            data[sender] = rec
-            _save_usage(data)
-            return True
-    msg = (
-        "Your 2 free conversions are complete.\n\n"
-        + PRICE + "\n\n"
-    )
-    if PAYMENT_INFO:
-        msg += "To continue, please pay here:\n" + PAYMENT_INFO + "\n\n"
-    msg += "After payment, send your payment screenshot here and you will receive an unlock code."
-    send_text(sender, msg)
-    return False
+def price_text():
+    pay = f"\n\n{PAYMENT_INFO}" if PAYMENT_INFO else ""
+    return f"{PRICE_TEXT}{pay}\n\nAfter paying, send: PAID <transaction ID>"
+
+
+def owner_command(sender, text):
+    parts = text.split()
+    cmd = parts[0].lower()
+    number = re.sub(r"\D", "", parts[1]) if len(parts) > 1 else ""
+    if cmd == "/add" and number and len(parts) == 3 and parts[2].isdecimal() and 0 < int(parts[2]) <= 10000:
+        store.add_credits(number, int(parts[2]))
+        say(number, f"Payment confirmed. {parts[2]} conversions added. Thank you!")
+        reply = f"Added {parts[2]} to {number}. Balance: {store.user(number)['credits']}"
+    elif cmd == "/balance" and number:
+        reply = str(store.user(number))
+    elif cmd in ("/block", "/unblock") and number:
+        store.block(number, cmd == "/block")
+        reply = f"{number}: {cmd[1:]}ed"
+    elif cmd == "/pending":
+        reply = "\n".join(f"{p}  {t}" for p, t in store.pending()) or "No pending payments."
+    elif cmd == "/stats":
+        reply = "Users: %d\nFiles converted: %d" % store.stats()
+    else:
+        reply = "/add <number> <count>\n/balance <number>\n/pending\n/stats\n/block <number>\n/unblock <number>"
+    say(sender, reply)
 
 
 def handle_text(sender, body):
-    text = (body or "").strip().lower()
-    if UNLOCK_CODE and text == UNLOCK_CODE.strip().lower():
-        with _usage_lock:
-            data = _usage()
-            rec = data.get(sender, {"used": 0})
-            rec["unlocked"] = True
-            data[sender] = rec
-            _save_usage(data)
-        send_text(sender, "Thank you! Your SheetWala access is now unlocked. Please send your PDF or photo.")
-    elif text in ("price", "rates", "rate"):
-        send_text(sender, PRICE)
-    else:
-        send_text(sender, WELCOME)
-
-
-def handle_document(sender, doc):
-    filename = doc.get("filename", "file.pdf")
-    lower = filename.lower()
-    if lower.endswith((".jpg", ".jpeg", ".png", ".webp")):
-        # Photo sent as a document (full quality) — same OCR path.
-        handle_image(sender, doc)
-        return
-    if not lower.endswith(".pdf"):
-        send_text(sender, "Please send a PDF or a photo of your invoice, and I will convert it to Excel.")
-        return
-    if not check_trial(sender):
-        return
-    send_text(sender, "PDF received. Converting it to Excel, please wait a moment...")
-    pdf_path = xlsx_path = None
-    try:
-        pdf_path = download_media(doc["id"])
-        xlsx_path = pdf_path.replace(".pdf", ".xlsx")
-        info = pdf_to_excel(pdf_path, xlsx_path)
-        media_id = upload_media(xlsx_path)
-        caption = (
-            f"Done! {info['rows']} rows, {info['pages']} pages.\n"
-            f"{info['note']}"
-        )
-        out_name = os.path.splitext(os.path.basename(filename))[0] + ".xlsx"
-        send_document(sender, media_id, out_name, caption)
-    except Exception as exc:  # keep the bot alive, tell the user
-        send_text(
-            sender,
-            "Sorry, I could not extract data from this PDF. "
-            "Please try sending another PDF.",
-        )
-        print("ERROR:", exc)
-    finally:
-        for p in (pdf_path, xlsx_path):
-            if p and os.path.exists(p):
-                os.remove(p)
-
-
-def handle_image(sender, image):
-    if not check_trial(sender):
-        return
-    send_text(sender, "Photo received. Reading it and building your Excel file, please wait a moment...")
-    img_path = xlsx_path = None
-    try:
-        img_path = download_media(image["id"], suffix=".jpg")
-        xlsx_path = img_path.replace(".jpg", ".xlsx")
-        info = image_to_excel(img_path, xlsx_path)
-        media_id = upload_media(xlsx_path)
-        caption = (
-            f"Done! {info['rows']} rows.\n"
-            f"{info['note']}"
-        )
-        send_document(sender, media_id, "photo-data.xlsx", caption)
-    except Exception as exc:
-        send_text(
-            sender,
-            "Sorry, I could not read data from this photo. "
-            "Please try a clear, straight photo.",
-        )
-        print("IMAGE ERROR:", exc)
-    finally:
-        for pth in (img_path, xlsx_path):
-            if pth and os.path.exists(pth):
-                os.remove(pth)
-
-
-@app.route("/webhook", methods=["GET"])
-def verify():
-    mode = request.args.get("hub.mode")
-    token = request.args.get("hub.verify_token")
-    challenge = request.args.get("hub.challenge")
-    if mode == "subscribe" and token == VERIFY_TOKEN:
-        return challenge, 200
-    return "forbidden", 403
-
-
-def _process(msg):
-    sender = msg["from"]
-    mtype = msg.get("type")
-    try:
-        if mtype == "text":
-            handle_text(sender, msg["text"].get("body", ""))
-        elif mtype == "document":
-            handle_document(sender, msg["document"])
-        elif mtype == "image":
-            handle_image(sender, msg["image"])
+    text = body.strip()
+    word = text.lower()
+    paid = re.match(r"(?i)^paid\s+([A-Za-z0-9-]{6,40})$", text)
+    if sender in OWNERS and text.startswith("/"):
+        owner_command(sender, text)
+    elif paid:
+        if store.add_payment(sender, paid.group(1).upper()):
+            say(sender, "Thank you. Your payment will be checked and you will get a confirmation here.")
+            for owner in OWNERS:
+                say(owner, f"Payment claim from {sender}\nTID: {paid.group(1).upper()}\n"
+                           f"Verify it, then send: /add {sender} <count>")
         else:
-            send_text(
-                sender,
-                "I process PDFs and invoice photos. "
-                "Please send your PDF or photo, or type HELP.",
-            )
-    except Exception as exc:
-        print("PROCESS ERROR:", exc)
+            say(sender, "This transaction ID was already submitted, or you have too many pending requests.")
+    elif word in ("price", "rates", "rate"):
+        say(sender, price_text())
+    elif word == "balance":
+        u = store.user(sender)
+        say(sender, f"Free left: {u['trial_left']}\nPaid left: {u['credits']}")
+    else:
+        say(sender, help_text(sender))
 
 
-@app.route("/webhook", methods=["POST"])
-def incoming():
-    # Reply to Meta immediately; OCR can take a minute and Meta
-    # retries (duplicating replies) if we make it wait.
-    data = request.get_json(force=True, silent=True) or {}
+def enqueue(msg_id, sender, media, is_image):
+    name = media.get("filename") or ("photo.jpg" if is_image else "file.pdf")
+    if not is_image and name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        is_image = True
+    elif not is_image and not name.lower().endswith(".pdf"):
+        return say(sender, "Please send a PDF file or a photo.")
+    if sender not in OWNERS:
+        if not store.reserve(msg_id, sender):
+            return say(sender, f"Your free conversions are used up.\n\n{price_text()}")
     try:
-        value = data["entry"][0]["changes"][0]["value"]
-        for msg in value.get("messages", []):
-            mid = msg.get("id", "")
-            with _seen_lock:
-                if mid in _seen_ids:
-                    continue
-                _seen_ids.add(mid)
-            def _run(m=msg):
-                with _process_lock:
-                    _process(m)
-            threading.Thread(target=_run, daemon=True).start()
-    except Exception as exc:
-        print("WEBHOOK ERROR:", exc)
-    return jsonify({"ok": True})
+        jobs.put_nowait((msg_id, sender, media["id"], name, is_image))
+    except queue.Full:
+        store.finish(msg_id, False)
+        say(sender, "The service is busy. Please send your file again in a few minutes.")
 
 
-@app.route("/", methods=["GET"])
-def home():
-    return "WhatsApp PDF-to-Excel bot is running."
+def process(msg_id, sender, media_id, name, is_image):
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = api("GET", f"{GRAPH}/{media_id}").json()
+            if int(meta.get("file_size", 0)) > MAX_MB * 1024 * 1024:
+                raise ConversionError(f"This file is larger than {MAX_MB} MB.")
+            source, target = os.path.join(tmp, "input"), os.path.join(tmp, "output.xlsx")
+            with open(source, "wb") as f:
+                f.write(api("GET", meta["url"]).content)
+            info = convert(source, target, is_image, MAX_PAGES)
+            with open(target, "rb") as f:
+                uploaded = api("POST", f"{GRAPH}/{PHONE_ID}/media", data={"messaging_product": "whatsapp"},
+                               files={"file": ("data.xlsx", f, XLSX)}).json()["id"]
+            caption = f"Done! {info['pages']} page(s), {info['lines']} lines.\nTotal check: {info['status']}"
+            if info["status"] == "MISMATCH":
+                caption += " - see the Check sheet."
+            if info["ocr"]:
+                caption += "\nRead by OCR: please verify the figures."
+            if sender not in OWNERS:
+                u = store.user(sender)
+                caption += f"\nRemaining: {u['trial_left']} free, {u['credits']} paid."
+            out = os.path.splitext(os.path.basename(name))[0] + ".xlsx"
+            send(sender, "document", {"id": uploaded, "filename": out, "caption": caption})
+            ok = True
+    except ConversionError as exc:
+        say(sender, f"{exc}\nThis file was not counted.")
+    except Exception:
+        log.exception("Conversion failed")
+        say(sender, "Sorry, the conversion failed. This file was not counted. Please try again.")
+    finally:
+        store.finish(msg_id, ok)
 
+
+def handle(msg):
+    sender, msg_id, kind = msg["from"], msg["id"], msg.get("type")
+    if not store.claim(msg_id, sender) or store.user(sender)["blocked"]:
+        return
+    if kind == "text":
+        handle_text(sender, msg["text"].get("body", ""))
+    elif kind in ("document", "image"):
+        enqueue(msg_id, sender, msg[kind], kind == "image")
+    else:
+        say(sender, help_text(sender))
+
+
+def worker():
+    while True:
+        job = jobs.get()
+        try:
+            process(*job)
+        except Exception:
+            log.exception("Worker error")
+        finally:
+            jobs.task_done()
+
+
+@app.get("/")
+def health():
+    return f"{BRAND} is running."
+
+
+@app.get("/webhook")
+def verify():
+    if request.args.get("hub.mode") == "subscribe" and hmac.compare_digest(
+            request.args.get("hub.verify_token", "").encode(), VERIFY_TOKEN.encode()):
+        return request.args.get("hub.challenge", ""), 200, {"Content-Type": "text/plain"}
+    abort(403)
+
+
+@app.post("/webhook")
+def incoming():
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), request.get_data(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), request.headers.get("X-Hub-Signature-256", "").encode()):
+        abort(403)
+    data = request.get_json(silent=True) or {}
+    # An error here returns 500, so Meta retries instead of losing the message.
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            if value.get("metadata", {}).get("phone_number_id") == PHONE_ID:
+                for msg in value.get("messages", []):
+                    handle(msg)
+    return {"ok": True}
+
+
+store.recover()
+threading.Thread(target=worker, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
