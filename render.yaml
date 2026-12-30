@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: sheetwala-bot
+    runtime: python
+    # Recommended: starter or higher (1 GB+ RAM if using local RapidOCR without Gemini)
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 4 --timeout 180 bot:app
+    healthCheckPath: /health
+    envVars:
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: PHONE_NUMBER_ID
+        sync: false
+      - key: APP_SECRET
+        sync: false
+      - key: VERIFY_TOKEN
+        sync: false
+      - key: OWNER_NUMBERS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
+      - key: GEMINI_MODE
+        value: auto
+      - key: SEND_PROCESSING_MSG
+        value: "false"
+      - key: RATE_LIMIT_PER_MIN
+        value: "12"
+      - key: GRAPH_VERSION
+        value: v26.0
+      - key: BRAND_NAME
+        value: SheetWala
+      - key: TRIAL_LIMIT
+        value: "5"
+      - key: MAX_PAGES
+        value: "10"
+      - key: MAX_FILE_MB
+        value: "8"
+      - key: PRICE_TEXT
+        sync: false
+      - key: PAYMENT_INFO
+        sync: false
