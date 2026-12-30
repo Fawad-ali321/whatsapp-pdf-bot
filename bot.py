@@ -50,7 +50,12 @@ APP_SECRET, VERIFY_TOKEN = env("APP_SECRET"), env("VERIFY_TOKEN")
 OWNERS = {re.sub(r"\D", "", n) for n in env("OWNER_NUMBERS").split(",") if n.strip()}
 GRAPH = f"https://graph.facebook.com/{env('GRAPH_VERSION', 'v26.0')}"
 BRAND = env("BRAND_NAME", "SheetWala")
-PRICE_TEXT = env("PRICE_TEXT", "Contact us for pricing.").replace("\\n", "\n")
+DEFAULT_PRICE_TEXT = (
+    "Plans / Packages:\n"
+    "• Starter: 20 files - Rs. 500\n"
+    "• Business: 100 files - Rs. 2,000"
+)
+PRICE_TEXT = ((os.environ.get("PRICE_TEXT") or "").strip() or DEFAULT_PRICE_TEXT).replace("\\n", "\n")
 PAYMENT_INFO = env("PAYMENT_INFO", "").replace("\\n", "\n")
 TRIAL = int(env("TRIAL_LIMIT", "5"))
 MAX_PAGES = int(env("MAX_PAGES", "10"))
@@ -246,7 +251,8 @@ def help_text(phone):
         f"Free conversions left: {u['trial_left']}\n"
         f"Paid conversions left: {u['credits']}\n"
         f"Limit: {MAX_PAGES} pages / {MAX_MB} MB per file.\n\n"
-        "Type PRICE, BALANCE or HELP.\n"
+        f"{PRICE_TEXT}\n\n"
+        "Type PLAN (for payment details), BALANCE or HELP.\n"
         "Your files are deleted right after processing."
     )
 
@@ -333,7 +339,10 @@ def handle_text(sender, body):
                 )
         else:
             say(sender, "This transaction ID was already submitted, or you have too many pending requests.")
-    elif word in ("price", "rates", "rate"):
+    elif word in (
+        "price", "prices", "pricing", "rate", "rates", "plan", "plans",
+        "package", "packages", "pkg", "charges", "fee", "fees", "cost",
+    ):
         say(sender, price_text())
     elif word == "balance":
         u = store.user(sender)
@@ -428,6 +437,8 @@ def process(msg_id, sender, media_id, name, is_image):
             if sender not in OWNERS:
                 u = store.user(sender)
                 caption += f"\nRemaining: {u['trial_left']} free, {u['credits']} paid."
+                if u["trial_left"] == 0 and u["credits"] == 0:
+                    caption += "\nType PLAN to buy more conversions."
             out = _safe_xlsx_name(name)
             send(sender, "document", {"id": uploaded, "filename": out, "caption": caption[:1024]})
             ok = True
