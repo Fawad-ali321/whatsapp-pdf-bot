@@ -418,6 +418,17 @@ def _to_float_or_none(val):
     return None
 
 
+def count_pages(source, is_image=False):
+    """Fast page count for per-page credit billing (1 for images, page count for PDFs)."""
+    if is_image:
+        return 1
+    try:
+        with pdfplumber.open(source) as pdf:
+            return len(pdf.pages)
+    except Exception:
+        raise ConversionError("This PDF could not be opened. It may be damaged or password protected.")
+
+
 def _render_pdf_page(doc, page_index):
     p = doc[page_index]
     scale = min(2.5, 1800 / max(p.get_size()))

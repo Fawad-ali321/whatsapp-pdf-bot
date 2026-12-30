@@ -16,7 +16,7 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, abort, request
 
-from converter import ConversionError, convert
+from converter import ConversionError, convert, count_pages
 from store import Store
 
 load_dotenv()
@@ -52,8 +52,9 @@ GRAPH = f"https://graph.facebook.com/{env('GRAPH_VERSION', 'v26.0')}"
 BRAND = env("BRAND_NAME", "SheetWala")
 DEFAULT_PRICE_TEXT = (
     "Plans / Packages:\n"
-    "• Starter: 20 files - Rs. 500\n"
-    "• Business: 100 files - Rs. 2,000"
+    "• Starter: 20 pages - Rs. 500\n"
+    "• Standard: 50 pages - Rs. 1,100\n"
+    "• Business: 100 pages - Rs. 2,000"
 )
 PRICE_TEXT = ((os.environ.get("PRICE_TEXT") or "").strip() or DEFAULT_PRICE_TEXT).replace("\\n", "\n")
 PAYMENT_INFO = env("PAYMENT_INFO", "").replace("\\n", "\n")
@@ -248,10 +249,11 @@ def help_text(phone):
         f"Welcome to {BRAND}!\n"
         f"Send a PDF or a clear photo and get an Excel file back.\n"
         f"{ai_note}\n\n"
-        f"Free conversions left: {u['trial_left']}\n"
-        f"Paid conversions left: {u['credits']}\n"
+        f"Free pages left: {u['trial_left']}\n"
+        f"Paid pages left: {u['credits']}\n"
         f"Limit: {MAX_PAGES} pages / {MAX_MB} MB per file.\n\n"
         f"{PRICE_TEXT}\n\n"
+        "1 page = 1 credit (photo = 1 page, 5-page PDF = 5 pages).\n"
         "Type PLAN (for payment details), BALANCE or HELP.\n"
         "Your files are deleted right after processing."
     )
@@ -283,7 +285,7 @@ def owner_command(sender, text):
     if cmd == "/add" and number and len(parts) in (3, 4) and parts[2].isdecimal() and 0 < int(parts[2]) <= 10000:
         txid = parts[3].upper() if len(parts) == 4 else None
         approved_txid = store.add_credits(number, int(parts[2]), txid=txid)
-        ok, err = say(number, f"Payment confirmed. {parts[2]} conversions added. Thank you!")
+        ok, err = say(number, f"Payment confirmed. {parts[2]} pages added. Thank you!")
         tx_note = f" (approved {approved_txid})" if approved_txid else (
             f" (warning: TXID {txid} not pending)" if txid else ""
         )
@@ -346,7 +348,7 @@ def handle_text(sender, body):
         say(sender, price_text())
     elif word == "balance":
         u = store.user(sender)
-        say(sender, f"Free left: {u['trial_left']}\nPaid left: {u['credits']}")
+        say(sender, f"Free pages left: {u['trial_left']}\nPaid pages left: {u['credits']}")
     else:
         say(sender, help_text(sender))
 
@@ -370,14 +372,15 @@ def enqueue(msg_id, sender, media, is_image):
 
     if sender in OWNERS:
         store.mark_owner_job(msg_id)
-    elif not store.reserve(msg_id, sender):
-        return say(sender, f"Your free conversions are used up.\n\n{price_text()}")
+    else:
+        u = store.user(sender)
+        if u["trial_left"] + u["credits"] <= 0:
+            return say(sender, f"Your free pages are used up.\n\n{price_text()}")
 
     _recover_once_per_pid()
     with _job_lock:
         _prune_jobs_locked()
         if len(_job_threads) >= max(MAX_CONCURRENT_JOBS, 1) * 4:
-            store.finish(msg_id, False)
             return say(sender, "The service is busy. Please send your file again in a few minutes.")
         t = threading.Thread(
             target=process,
@@ -412,7 +415,24 @@ def process(msg_id, sender, media_id, name, is_image):
             source, target = os.path.join(tmp, "input"), os.path.join(tmp, "output.xlsx")
             _download_limited(meta["url"], source, max_bytes)
             dl_bytes = os.path.getsize(source)
-            _log(f"DOWNLOADED {tag} bytes={dl_bytes} elapsed={time.monotonic() - t0:.1f}s -> converting")
+            page_count = count_pages(source, is_image)
+            if page_count < 1:
+                raise ConversionError("This file has no readable pages.")
+            if page_count > MAX_PAGES:
+                raise ConversionError(
+                    f"This PDF has {page_count} pages. The limit is {MAX_PAGES} pages per file."
+                )
+            if sender not in OWNERS:
+                if not store.reserve_pages(msg_id, sender, page_count):
+                    u = store.user(sender)
+                    avail = u["trial_left"] + u["credits"]
+                    raise ConversionError(
+                        f"This file has {page_count} page(s), but you only have {avail} page(s) left.\n\n{price_text()}"
+                    )
+            _log(
+                f"DOWNLOADED {tag} bytes={dl_bytes} pages={page_count} "
+                f"elapsed={time.monotonic() - t0:.1f}s -> converting"
+            )
             with _get_convert_lock():
                 info = convert(source, target, is_image, MAX_PAGES)
             _log(
@@ -427,7 +447,10 @@ def process(msg_id, sender, media_id, name, is_image):
                     files={"file": ("data.xlsx", f, XLSX)},
                 ).json()["id"]
             _log(f"UPLOADED {tag} media_id={uploaded} elapsed={time.monotonic() - t0:.1f}s")
-            caption = f"Done! {info['pages']} page(s), {info['lines']} lines.\nTotal check: {info['status']}"
+            caption = (
+                f"Done! {info['pages']} page(s) ({info['lines']} lines).\n"
+                f"Total check: {info['status']}"
+            )
             if info["status"] == "MISMATCH":
                 caption += " - see the Check sheet."
             if info.get("handwritten"):
@@ -436,9 +459,9 @@ def process(msg_id, sender, media_id, name, is_image):
                 caption += "\nRead by OCR: please verify the figures."
             if sender not in OWNERS:
                 u = store.user(sender)
-                caption += f"\nRemaining: {u['trial_left']} free, {u['credits']} paid."
+                caption += f"\nRemaining: {u['trial_left']} free, {u['credits']} paid page(s)."
                 if u["trial_left"] == 0 and u["credits"] == 0:
-                    caption += "\nType PLAN to buy more conversions."
+                    caption += "\nType PLAN to buy more pages."
             out = _safe_xlsx_name(name)
             send(sender, "document", {"id": uploaded, "filename": out, "caption": caption[:1024]})
             ok = True

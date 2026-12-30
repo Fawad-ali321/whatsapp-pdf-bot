@@ -121,33 +121,71 @@ class Store:
             ).fetchone()
         return {"trial_left": max(self.trial - used, 0), "credits": credits, "blocked": bool(blocked)}
 
-    def reserve(self, msg_id, phone):
-        """Atomically take one conversion. Returns 'trial', 'paid' or None."""
+    def reserve_pages(self, msg_id, phone, pages):
+        """Atomically deduct `pages` conversions (trial first, then paid).
+
+        Encodes exact deducted counts in `jobs.source` ('mix:<trial>:<paid>')
+        so refunds work accurately without any database schema migration.
+        Returns source string on success, or None if balance is insufficient.
+        """
+        pages = max(int(pages), 1)
         with self._db() as q:
             self._user(q, phone)
-            if q("UPDATE users SET trial_used=trial_used+1 WHERE phone=? AND trial_used<?",
-                 (phone, self.trial)).rowcount:
+            used, credits = q(
+                "SELECT trial_used, credits FROM users WHERE phone=?", (phone,)
+            ).fetchone()
+            trial_left = max(self.trial - used, 0)
+            if trial_left + credits < pages:
+                return None
+            take_trial = min(trial_left, pages)
+            take_paid = pages - take_trial
+            updated = q(
+                "UPDATE users SET trial_used=trial_used+?, credits=credits-? "
+                "WHERE phone=? AND (?-trial_used)>=? AND credits>=?",
+                (take_trial, take_paid, phone, self.trial, take_trial, take_paid),
+            ).rowcount
+            if not updated:
+                return None
+            if take_trial == 1 and take_paid == 0:
                 source = "trial"
-            elif q("UPDATE users SET credits=credits-1 WHERE phone=? AND credits>0", (phone,)).rowcount:
+            elif take_paid == 1 and take_trial == 0:
                 source = "paid"
             else:
-                return None
+                source = f"mix:{take_trial}:{take_paid}"
             q("UPDATE jobs SET status='queued', source=? WHERE id=?", (source, msg_id))
         return source
 
+    def reserve(self, msg_id, phone):
+        """Atomically take one conversion (kept for backward compatibility)."""
+        return self.reserve_pages(msg_id, phone, 1)
+
     def finish(self, msg_id, ok):
-        """Close a job; a failed job gives the conversion back (once only)."""
+        """Close a job; a failed job refunds the exact pages deducted (once only)."""
         with self._db() as q:
             row = q("SELECT phone, source FROM jobs WHERE id=?", (msg_id,)).fetchone()
             done = q(
                 "UPDATE jobs SET status=? WHERE id=? AND status='queued'",
                 ("done" if ok else "failed", msg_id),
             ).rowcount
-            if done and not ok and row and row[1] == "trial":
-                q("UPDATE users SET trial_used=CASE WHEN trial_used>0 THEN trial_used-1 ELSE 0 END WHERE phone=?",
-                  (row[0],))
-            elif done and not ok and row and row[1] == "paid":
-                q("UPDATE users SET credits=credits+1 WHERE phone=?", (row[0],))
+            if not done or ok or not row:
+                return
+            phone, source = row[0], (row[1] or "")
+            refund_trial, refund_paid = 0, 0
+            if source == "trial":
+                refund_trial = 1
+            elif source == "paid":
+                refund_paid = 1
+            elif source.startswith("mix:"):
+                parts = source.split(":")
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    refund_trial, refund_paid = int(parts[1]), int(parts[2])
+            if refund_trial or refund_paid:
+                q(
+                    "UPDATE users SET "
+                    "trial_used=CASE WHEN trial_used>? THEN trial_used-? ELSE 0 END, "
+                    "credits=credits+? WHERE phone=?",
+                    (refund_trial, refund_trial, refund_paid, phone),
+                )
 
     def recover(self):
         """Refund jobs interrupted by a restart."""
