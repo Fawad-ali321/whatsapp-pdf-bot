@@ -133,9 +133,24 @@ UNLOCK_CODE = os.environ.get("UNLOCK_CODE", "")
 OWNER_NUMBERS = {n.strip() for n in os.environ.get("OWNER_NUMBERS", "").split(",") if n.strip()}
 _USAGE_FILE = os.path.join(tempfile.gettempdir(), "sheetwala_usage.json")
 _usage_lock = threading.Lock()
+# Persistent store (free Upstash Redis) so the free-trial count survives
+# Render restarts/redeploys. Falls back to a local file if not configured.
+UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 
 
 def _usage():
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        try:
+            r = requests.get(
+                UPSTASH_URL + "/get/sheetwala_usage",
+                headers={"Authorization": "Bearer " + UPSTASH_TOKEN},
+                timeout=10,
+            )
+            val = r.json().get("result")
+            return json.loads(val) if val else {}
+        except Exception as e:
+            print("USAGE LOAD ERROR:", e)
     try:
         with open(_USAGE_FILE) as f:
             return json.load(f)
@@ -144,6 +159,17 @@ def _usage():
 
 
 def _save_usage(data):
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        try:
+            requests.post(
+                UPSTASH_URL + "/set/sheetwala_usage",
+                headers={"Authorization": "Bearer " + UPSTASH_TOKEN},
+                data=json.dumps(data),
+                timeout=10,
+            )
+            return
+        except Exception as e:
+            print("USAGE SAVE ERROR:", e)
     try:
         with open(_USAGE_FILE, "w") as f:
             json.dump(data, f)
