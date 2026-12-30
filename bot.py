@@ -66,16 +66,66 @@ HEIC_MIMES = {"image/heic", "image/heif"}
 PAID_RE = re.compile(r"(?i)^paid[\s:#-]+([A-Za-z0-9-]{6,40})$")
 
 store = Store(env("DATABASE_URL", ""), env("DB_PATH", "sheetwala.db"), TRIAL)
-jobs = queue.Queue(maxsize=20)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
 _rate_lock = threading.Lock()
 _rate_hits = collections.defaultdict(collections.deque)
 _rate_warned = {}
-_worker_lock = threading.Lock()
-_worker_thread = None
-_recovered = False
+
+# Fork-safe per-job thread tracking (no global pre-fork queue mutex or daemon thread!)
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
+_job_lock = threading.Lock()
+_job_threads = []
+_job_pid = None
+_recovered_pid = None
+_last_job = "none"
+_last_error = ""
+
+
+class _JobTracker:
+    """Keeps `jobs.join()` / `jobs.qsize()` API for tests and health checks."""
+    def qsize(self):
+        with _job_lock:
+            _prune_jobs_locked()
+            return len(_job_threads)
+
+    def join(self, timeout=30):
+        deadline = time.monotonic() + timeout
+        while True:
+            with _job_lock:
+                _prune_jobs_locked()
+                pending = list(_job_threads)
+            if not pending or time.monotonic() >= deadline:
+                return
+            for t in pending:
+                t.join(timeout=max(0.05, deadline - time.monotonic()))
+
+
+jobs = _JobTracker()
+
+
+def _prune_jobs_locked():
+    global _job_threads, _job_pid
+    pid = os.getpid()
+    if _job_pid != pid:
+        _job_threads = []
+        _job_pid = pid
+    else:
+        _job_threads = [t for t in _job_threads if t.is_alive()]
+
+
+def _recover_once_per_pid():
+    global _recovered_pid
+    pid = os.getpid()
+    if _recovered_pid != pid:
+        _recovered_pid = pid
+        if int(os.environ.get("WEB_CONCURRENCY", "1") or "1") > 1:
+            _log("WARNING: WEB_CONCURRENCY > 1 detected! Keep --workers 1.")
+        try:
+            store.recover()
+        except Exception as exc:
+            _log(f"RECOVER_WARN pid={pid}: {exc}")
 
 
 def api(method, url, **kwargs):
@@ -300,24 +350,35 @@ def enqueue(msg_id, sender, media, is_image):
     elif not store.reserve(msg_id, sender):
         return say(sender, f"Your free conversions are used up.\n\n{price_text()}")
 
-    _ensure_worker()
-    try:
-        jobs.put_nowait((msg_id, sender, media["id"], name, is_image))
-    except queue.Full:
-        store.finish(msg_id, False)
-        return say(sender, "The service is busy. Please send your file again in a few minutes.")
+    _recover_once_per_pid()
+    with _job_lock:
+        _prune_jobs_locked()
+        if len(_job_threads) >= max(MAX_CONCURRENT_JOBS, 1) * 4:
+            store.finish(msg_id, False)
+            return say(sender, "The service is busy. Please send your file again in a few minutes.")
+        t = threading.Thread(
+            target=process,
+            args=(msg_id, sender, media["id"], name, is_image),
+            daemon=True,
+            name=f"job-{msg_id[-6:]}",
+        )
+        _job_threads.append(t)
+        qcount = len(_job_threads)
+    t.start()
 
-    _log(f"QUEUED job={msg_id[-8:]} from=...{sender[-4:]} is_image={is_image} mime={mime or '-'} qsize={jobs.qsize()}")
+    _log(f"DISPATCHED pid={os.getpid()} job={msg_id[-8:]} from=...{sender[-4:]} is_image={is_image} mime={mime or '-'} active={qcount}")
     if SEND_PROCESSING_MSG:
         say(sender, "Received! Converting your file to Excel, please wait...")
 
 
 def process(msg_id, sender, media_id, name, is_image):
+    global _last_job, _last_error
     ok = False
     tag = f"job={msg_id[-8:]}"
     t0 = time.monotonic()
     has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-    _log(f"START {tag} is_image={is_image} gemini={has_gemini}")
+    _last_job = f"RUNNING {tag}"
+    _log(f"START pid={os.getpid()} {tag} is_image={is_image} gemini={has_gemini}")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             meta = api("GET", f"{GRAPH}/{media_id}").json()
@@ -355,16 +416,28 @@ def process(msg_id, sender, media_id, name, is_image):
             out = _safe_xlsx_name(name)
             send(sender, "document", {"id": uploaded, "filename": out, "caption": caption[:1024]})
             ok = True
+            _last_job = f"SENT {tag} {info.get('engine')} {time.monotonic() - t0:.1f}s"
+            _last_error = ""
             _log(f"SENT {tag} file={out} total={time.monotonic() - t0:.1f}s")
     except ConversionError as exc:
+        _last_job = f"ERR {tag}"
+        _last_error = str(exc)[:200]
         _log(f"CONVERSION_ERROR {tag}: {exc}")
         say(sender, f"{exc}\nThis file was not counted.")
-    except Exception as exc:
-        _log(f"FAILED {tag}: {type(exc).__name__}: {exc}")
-        log.exception("Conversion failed")
-        say(sender, "Sorry, the conversion failed. This file was not counted. Please try again.")
+    except BaseException as exc:
+        _last_job = f"FAIL {tag}"
+        _last_error = f"{type(exc).__name__}: {exc}"[:200]
+        _log(f"FAILED {tag}: {_last_error}")
+        if isinstance(exc, Exception):
+            log.exception("Conversion failed")
+            say(sender, "Sorry, the conversion failed. This file was not counted. Please try again.")
+        else:
+            raise
     finally:
-        store.finish(msg_id, ok)
+        try:
+            store.finish(msg_id, ok)
+        except Exception as exc:
+            _log(f"FINISH_WARN {tag}: {exc}")
 
 
 def handle(msg):
@@ -394,31 +467,6 @@ def handle(msg):
         raise
 
 
-def worker():
-    while True:
-        job = jobs.get()
-        try:
-            process(*job)
-        except Exception:
-            log.exception("Worker error")
-        finally:
-            jobs.task_done()
-
-
-def _ensure_worker():
-    global _worker_thread, _recovered
-    with _worker_lock:
-        if not _recovered:
-            if int(os.environ.get("WEB_CONCURRENCY", "1") or "1") > 1:
-                _log("WARNING: WEB_CONCURRENCY > 1 detected! Keep --workers 1 for the in-process queue.")
-            store.recover()
-            _recovered = True
-        if _worker_thread is None or not _worker_thread.is_alive():
-            _worker_thread = threading.Thread(target=worker, daemon=True, name="sheetwala-worker")
-            _worker_thread.start()
-            _log(f"WORKER started pid={os.getpid()} ai_vision={bool(os.environ.get('GEMINI_API_KEY', '').strip())}")
-
-
 @app.get("/")
 def health():
     return f"{BRAND} is running."
@@ -429,10 +477,13 @@ def health_json():
     return {
         "ok": True,
         "brand": BRAND,
-        "queue": jobs.qsize(),
-        "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
+        "pid": os.getpid(),
+        "active_jobs": jobs.qsize(),
+        "worker_alive": True,
         "ai_vision": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
+        "last_job": _last_job,
+        "last_error": _last_error,
     }
 
 
@@ -460,8 +511,6 @@ def incoming():
                     handle(msg)
     return {"ok": True}
 
-
-_ensure_worker()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))

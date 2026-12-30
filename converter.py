@@ -333,7 +333,8 @@ def _call_gemini_batch(images, key, model):
         },
         timeout=90,
     )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
     data = resp.json()
     candidates = data.get("candidates") or []
     if not candidates:
@@ -475,6 +476,7 @@ def read_pdf(path, max_pages):
                     for r in ai["rows"]:
                         lines.append((scanned_images[0][0], " ".join(str(c) for c in r if c != "")))
             except Exception as exc:
+                print(f"[sheetwala] GEMINI_ERROR pdf: {type(exc).__name__}: {exc}", flush=True)
                 log.warning("Gemini Vision failed on PDF; falling back to local RapidOCR: %s", exc)
                 for no, img in scanned_images:
                     p_lines, p_table = ocr_page_data(img)
@@ -530,6 +532,7 @@ def read_image(path):
                 "ai_summary": ai["summary"],
             }
         except Exception as exc:
+            print(f"[sheetwala] GEMINI_ERROR image: {type(exc).__name__}: {exc}", flush=True)
             log.warning("Gemini Vision failed on image; falling back to local RapidOCR: %s", exc)
 
     p_lines, p_table = ocr_page_data(img)

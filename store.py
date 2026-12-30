@@ -3,6 +3,7 @@
 Uses thread-local connections (with automatic reconnect for PostgreSQL) so
 each request reuses its connection instead of opening a new TCP/SSL socket per query.
 """
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -38,19 +39,25 @@ class Store:
         return con, mark
 
     def _get_conn(self):
+        pid = os.getpid()
         con = getattr(self._local, "con", None)
+        con_pid = getattr(self._local, "pid", None)
         mark = getattr(self._local, "mark", None)
+        # Never reuse a DB socket inherited across a Gunicorn fork().
+        if con is not None and con_pid != pid:
+            con = None
         if con is not None and self.url and getattr(con, "closed", False):
             con = None
         if con is None:
             con, mark = self._connect()
-            self._local.con, self._local.mark = con, mark
+            self._local.con, self._local.mark, self._local.pid = con, mark, pid
         return con, mark
 
     def _reset_thread_conn(self):
         con = getattr(self._local, "con", None)
         self._local.con = None
         self._local.mark = None
+        self._local.pid = None
         if con is not None:
             try:
                 con.close()
