@@ -1,0 +1,3 @@
+# Optional heavy local OCR dependencies (only needed if running WITHOUT GEMINI_API_KEY
+# on a server with 1 GB+ RAM).
+rapidocr-onnxruntime==1.4.4

@@ -128,16 +128,25 @@ def split_line(line):
 _engine = None
 
 
+def _local_ocr_enabled():
+    return os.environ.get("DISABLE_LOCAL_OCR", "false").strip().lower() not in ("1", "true", "yes", "on")
+
+
 def _ocr(img):
     global _engine
-    import numpy as np
-    if _engine is None:
-        from rapidocr_onnxruntime import RapidOCR
-        # Single thread avoids OpenMP/onnxruntime deadlock & RAM spikes on small cloud containers.
-        try:
-            _engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
-        except TypeError:
-            _engine = RapidOCR()
+    if not _local_ocr_enabled():
+        raise ConversionError("AI OCR is temporarily busy. Please try again in a minute.")
+    try:
+        import numpy as np
+        if _engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+            # Single thread avoids OpenMP/onnxruntime deadlock & RAM spikes on small cloud containers.
+            try:
+                _engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            except TypeError:
+                _engine = RapidOCR()
+    except ImportError:
+        raise ConversionError("AI OCR is temporarily busy (local OCR not installed). Please try again in a minute.")
     result, _ = _engine(np.array(img.convert("RGB")))
     return [r for r in (result or []) if float(r[2]) >= 0.45]
 
@@ -478,6 +487,8 @@ def read_pdf(path, max_pages):
             except Exception as exc:
                 print(f"[sheetwala] GEMINI_ERROR pdf: {type(exc).__name__}: {exc}", flush=True)
                 log.warning("Gemini Vision failed on PDF; falling back to local RapidOCR: %s", exc)
+                if not _local_ocr_enabled():
+                    raise ConversionError("AI OCR is temporarily busy. Please resend your file in a minute.")
                 for no, img in scanned_images:
                     p_lines, p_table = ocr_page_data(img)
                     lines += [(no, l) for l in p_lines]
@@ -534,6 +545,8 @@ def read_image(path):
         except Exception as exc:
             print(f"[sheetwala] GEMINI_ERROR image: {type(exc).__name__}: {exc}", flush=True)
             log.warning("Gemini Vision failed on image; falling back to local RapidOCR: %s", exc)
+            if not _local_ocr_enabled():
+                raise ConversionError("AI OCR is temporarily busy. Please resend your photo in a minute.")
 
     p_lines, p_table = ocr_page_data(img)
     tables = [(1, p_table)] if p_table else []

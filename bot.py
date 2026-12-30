@@ -1,5 +1,6 @@
 """SheetWala: WhatsApp PDF / photo / scan / handwriting to Excel bot (official WhatsApp Cloud API)."""
 import collections
+import gc
 import hashlib
 import hmac
 import logging
@@ -79,8 +80,21 @@ _job_lock = threading.Lock()
 _job_threads = []
 _job_pid = None
 _recovered_pid = None
+_convert_lock = None
+_convert_lock_pid = None
 _last_job = "none"
 _last_error = ""
+
+
+def _get_convert_lock():
+    """Serialize heavy conversions per-PID so RAM stays well below 512 MB on free hosting."""
+    global _convert_lock, _convert_lock_pid
+    pid = os.getpid()
+    with _job_lock:
+        if _convert_lock is None or _convert_lock_pid != pid:
+            _convert_lock = threading.Lock()
+            _convert_lock_pid = pid
+        return _convert_lock
 
 
 class _JobTracker:
@@ -390,7 +404,8 @@ def process(msg_id, sender, media_id, name, is_image):
             _download_limited(meta["url"], source, max_bytes)
             dl_bytes = os.path.getsize(source)
             _log(f"DOWNLOADED {tag} bytes={dl_bytes} elapsed={time.monotonic() - t0:.1f}s -> converting")
-            info = convert(source, target, is_image, MAX_PAGES)
+            with _get_convert_lock():
+                info = convert(source, target, is_image, MAX_PAGES)
             _log(
                 f"CONVERTED {tag} engine={info.get('engine')} pages={info['pages']} "
                 f"lines={info['lines']} status={info['status']} elapsed={time.monotonic() - t0:.1f}s"
@@ -438,6 +453,7 @@ def process(msg_id, sender, media_id, name, is_image):
             store.finish(msg_id, ok)
         except Exception as exc:
             _log(f"FINISH_WARN {tag}: {exc}")
+        gc.collect()
 
 
 def handle(msg):
