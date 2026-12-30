@@ -133,7 +133,11 @@ def _ocr(img):
     import numpy as np
     if _engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        _engine = RapidOCR()
+        # Single thread avoids OpenMP/onnxruntime deadlock & RAM spikes on small cloud containers.
+        try:
+            _engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+        except TypeError:
+            _engine = RapidOCR()
     result, _ = _engine(np.array(img.convert("RGB")))
     return [r for r in (result or []) if float(r[2]) >= 0.45]
 
@@ -242,7 +246,7 @@ def _ocr_single(img):
         return best_rows
     rows = _group_rows(result)
     lines = _lines_from_rows(rows)
-    if len(lines) >= 4 and _score(lines) < len(lines):
+    if len(lines) >= 4 and _score(lines) < len(lines) * 0.5:
         rot_rows = _group_rows(_ocr(img.rotate(180, expand=True)))
         if _score(_lines_from_rows(rot_rows)) > _score(lines):
             return rot_rows
@@ -252,15 +256,16 @@ def _ocr_single(img):
 def ocr_page_data(img):
     """OCR with auto-rotation, tall-receipt tiling, and simple table reconstruction."""
     from PIL import Image
+    max_side = int(os.environ.get("LOCAL_OCR_MAX_SIDE", "1280"))
     w, h = img.size
     # Tall receipts (e.g. 1000x4000): avoid squashing width to ~350px by tiling vertically.
-    if h > w * 2.2 and h > 1800:
-        target_w = min(w, 1400)
+    if h > w * 2.2 and h > max_side:
+        target_w = min(w, 1100)
         if w != target_w:
             new_h = int(h * (target_w / w))
             img = img.resize((target_w, new_h), Image.Resampling.LANCZOS)
             w, h = img.size
-        chunk_h, overlap = 1400, 180
+        chunk_h, overlap = max_side, 160
         all_lines, all_rows = [], []
         y = 0
         while y < h:
@@ -278,7 +283,7 @@ def ocr_page_data(img):
             y = bottom - overlap
         return all_lines, _table_from_rows(all_rows)
 
-    work = _enhance_for_ocr(_resize_for_ocr(img, max_side=1800))
+    work = _enhance_for_ocr(_resize_for_ocr(img, max_side=max_side))
     rows = _ocr_single(work)
     return _lines_from_rows(rows), _table_from_rows(rows)
 

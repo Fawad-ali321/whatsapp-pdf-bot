@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -18,8 +19,18 @@ from converter import ConversionError, convert
 from store import Store
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stdout,
+    force=True,
+)
 log = logging.getLogger("sheetwala")
+
+
+def _log(msg):
+    """Unbuffered log line guaranteed to show up immediately in Render/Docker logs."""
+    print(f"[sheetwala] {msg}", file=sys.stdout, flush=True)
 
 
 def env(name, default=None):
@@ -63,7 +74,8 @@ _rate_lock = threading.Lock()
 _rate_hits = collections.defaultdict(collections.deque)
 _rate_warned = {}
 _worker_lock = threading.Lock()
-_worker_started = False
+_worker_thread = None
+_recovered = False
 
 
 def api(method, url, **kwargs):
@@ -288,18 +300,24 @@ def enqueue(msg_id, sender, media, is_image):
     elif not store.reserve(msg_id, sender):
         return say(sender, f"Your free conversions are used up.\n\n{price_text()}")
 
+    _ensure_worker()
     try:
         jobs.put_nowait((msg_id, sender, media["id"], name, is_image))
     except queue.Full:
         store.finish(msg_id, False)
         return say(sender, "The service is busy. Please send your file again in a few minutes.")
 
+    _log(f"QUEUED job={msg_id[-8:]} from=...{sender[-4:]} is_image={is_image} mime={mime or '-'} qsize={jobs.qsize()}")
     if SEND_PROCESSING_MSG:
         say(sender, "Received! Converting your file to Excel, please wait...")
 
 
 def process(msg_id, sender, media_id, name, is_image):
     ok = False
+    tag = f"job={msg_id[-8:]}"
+    t0 = time.monotonic()
+    has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    _log(f"START {tag} is_image={is_image} gemini={has_gemini}")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             meta = api("GET", f"{GRAPH}/{media_id}").json()
@@ -309,7 +327,13 @@ def process(msg_id, sender, media_id, name, is_image):
                 raise ConversionError(f"This file is larger than {MAX_MB} MB.")
             source, target = os.path.join(tmp, "input"), os.path.join(tmp, "output.xlsx")
             _download_limited(meta["url"], source, max_bytes)
+            dl_bytes = os.path.getsize(source)
+            _log(f"DOWNLOADED {tag} bytes={dl_bytes} elapsed={time.monotonic() - t0:.1f}s -> converting")
             info = convert(source, target, is_image, MAX_PAGES)
+            _log(
+                f"CONVERTED {tag} engine={info.get('engine')} pages={info['pages']} "
+                f"lines={info['lines']} status={info['status']} elapsed={time.monotonic() - t0:.1f}s"
+            )
             with open(target, "rb") as f:
                 uploaded = api(
                     "POST",
@@ -317,6 +341,7 @@ def process(msg_id, sender, media_id, name, is_image):
                     data={"messaging_product": "whatsapp"},
                     files={"file": ("data.xlsx", f, XLSX)},
                 ).json()["id"]
+            _log(f"UPLOADED {tag} media_id={uploaded} elapsed={time.monotonic() - t0:.1f}s")
             caption = f"Done! {info['pages']} page(s), {info['lines']} lines.\nTotal check: {info['status']}"
             if info["status"] == "MISMATCH":
                 caption += " - see the Check sheet."
@@ -330,9 +355,12 @@ def process(msg_id, sender, media_id, name, is_image):
             out = _safe_xlsx_name(name)
             send(sender, "document", {"id": uploaded, "filename": out, "caption": caption[:1024]})
             ok = True
+            _log(f"SENT {tag} file={out} total={time.monotonic() - t0:.1f}s")
     except ConversionError as exc:
+        _log(f"CONVERSION_ERROR {tag}: {exc}")
         say(sender, f"{exc}\nThis file was not counted.")
-    except Exception:
+    except Exception as exc:
+        _log(f"FAILED {tag}: {type(exc).__name__}: {exc}")
         log.exception("Conversion failed")
         say(sender, "Sorry, the conversion failed. This file was not counted. Please try again.")
     finally:
@@ -377,16 +405,18 @@ def worker():
             jobs.task_done()
 
 
-def _start_worker():
-    global _worker_started
+def _ensure_worker():
+    global _worker_thread, _recovered
     with _worker_lock:
-        if _worker_started:
-            return
-        if int(os.environ.get("WEB_CONCURRENCY", "1") or "1") > 1:
-            log.warning("WEB_CONCURRENCY > 1 detected! Keep --workers 1 because the job queue is in-process.")
-        store.recover()
-        threading.Thread(target=worker, daemon=True, name="sheetwala-worker").start()
-        _worker_started = True
+        if not _recovered:
+            if int(os.environ.get("WEB_CONCURRENCY", "1") or "1") > 1:
+                _log("WARNING: WEB_CONCURRENCY > 1 detected! Keep --workers 1 for the in-process queue.")
+            store.recover()
+            _recovered = True
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(target=worker, daemon=True, name="sheetwala-worker")
+            _worker_thread.start()
+            _log(f"WORKER started pid={os.getpid()} ai_vision={bool(os.environ.get('GEMINI_API_KEY', '').strip())}")
 
 
 @app.get("/")
@@ -400,7 +430,9 @@ def health_json():
         "ok": True,
         "brand": BRAND,
         "queue": jobs.qsize(),
+        "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
         "ai_vision": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
     }
 
 
@@ -429,7 +461,7 @@ def incoming():
     return {"ok": True}
 
 
-_start_worker()
+_ensure_worker()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
